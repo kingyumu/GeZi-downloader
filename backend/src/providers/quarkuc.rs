@@ -290,7 +290,7 @@ impl QuarkUc {
             });
             match self.post_json(&url, body, "获取分享直链").await {
                 Ok(v) => {
-                    let links = parse_links(&v, self.pan);
+                    let links = parse_links(&v, self.pan, &self.cookie);
                     if !links.is_empty() {
                         return Ok(links);
                     }
@@ -326,7 +326,7 @@ fn normalize_entry(it: &Value) -> FileEntry {
     }
 }
 
-fn parse_links(v: &Value, pan: PanKind) -> Vec<DownloadLink> {
+fn parse_links(v: &Value, pan: PanKind, cookie: &str) -> Vec<DownloadLink> {
     let arr = match v.get("data").and_then(|d| d.as_array()) {
         Some(a) => a,
         None => return vec![],
@@ -341,10 +341,13 @@ fn parse_links(v: &Value, pan: PanKind) -> Vec<DownloadLink> {
             if url.is_empty() {
                 return None;
             }
+            // 夸克/UC 的 CDN 会校验「取链身份」与「下载身份」一致：
+            // 少了 Cookie 会直接 412（实测），所以下载请求必须带上同一份 Cookie。
             let headers = vec![
                 ("User-Agent".to_string(), p.dl_ua.to_string()),
                 ("Referer".to_string(), p.referer.to_string()),
                 ("Origin".to_string(), p.origin.to_string()),
+                ("Cookie".to_string(), cookie.to_string()),
                 ("Accept".to_string(), "*/*".to_string()),
                 ("Accept-Encoding".to_string(), "identity".to_string()),
             ];

@@ -489,7 +489,9 @@ impl Engine {
                     }
                     if !(status == 200 || status == 206) {
                         attempts += 1;
-                        if status == 403 || status == 410 || status == 404 {
+                        // 412 是夸克/UC CDN 的「身份或凭证不一致」，通常意味着
+                        // Cookie / 直链过期，换链后重试。
+                        if status == 403 || status == 410 || status == 404 || status == 412 {
                             // 直链过期：换链后立刻重试
                             self.refresh_links(&task).await?;
                         }
