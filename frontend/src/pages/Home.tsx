@@ -85,7 +85,15 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
   const [creating, setCreating] = useState(false)
   const [passOpen, setPassOpen] = useState(false)
   const [passcode, setPasscode] = useState('')
+  const [defaultDir, setDefaultDir] = useState('')
   const resultRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    void api
+      .dirs('')
+      .then((d) => setDefaultDir(d.default))
+      .catch(() => {})
+  }, [])
 
   // 解析成功后把结果滚进视野（手机上尤其需要）
   useEffect(() => {
@@ -468,12 +476,12 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 <FolderOpenOutlined /> 下载到
               </Typography.Text>
-              <Tooltip title={destDir || '应用默认目录'}>
+              <Tooltip title={destDir || defaultDir || '应用默认目录'}>
                 <Typography.Text
                   ellipsis
-                  style={{ maxWidth: 240, fontSize: 12, background: 'rgba(0,0,0,0.04)', padding: '2px 8px', borderRadius: 6 }}
+                  style={{ maxWidth: 280, fontSize: 12, background: 'rgba(0,0,0,0.04)', padding: '2px 8px', borderRadius: 6 }}
                 >
-                  {destDir || '应用默认目录'}
+                  {destDir || defaultDir || '应用默认目录'}
                 </Typography.Text>
               </Tooltip>
               <Button size="small" onClick={() => setDirOpen(true)}>

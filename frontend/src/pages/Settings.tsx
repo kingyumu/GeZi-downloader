@@ -41,11 +41,16 @@ export default function SettingsPage({ settings, onSaved }: Props) {
   const [saving, setSaving] = useState(false)
   const [dirOpen, setDirOpen] = useState(false)
   const [version, setVersion] = useState('')
+  const [resolvedDefault, setResolvedDefault] = useState('')
 
   useEffect(() => {
     void api
       .meta()
       .then((m) => setVersion(m.version))
+      .catch(() => {})
+    void api
+      .dirs('')
+      .then((d) => setResolvedDefault(d.default))
       .catch(() => {})
   }, [])
 
@@ -87,7 +92,8 @@ export default function SettingsPage({ settings, onSaved }: Props) {
           <Button onClick={() => setDirOpen(true)}>选择</Button>
         </Space.Compact>
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
-          默认目录在应用共享目录内，卸载时可选保留数据。自定义目录需要应用有写权限。
+          留空时下载到：{resolvedDefault || '应用数据目录'}（在飞牛文件管理的应用共享目录里）。
+          自定义目录需要该目录对应用可写，否则创建任务时会明确报错。
         </Typography.Text>
       </Card>
 
