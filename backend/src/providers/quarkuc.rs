@@ -28,7 +28,11 @@ impl QuarkUc {
         let p = self.profile();
         let ua = self.pan.ua_for(url, true);
         let same_origin = url.contains("pan.quark.cn");
-        self.http
+        // UC 网页域（drive.uc.cn）按 UA 分身份，不能同时带客户端 Sec-Ch-Ua，
+        // 两者对不上反而更像伪造。
+        let web_domain = self.pan == PanKind::Uc && url.contains("drive.uc.cn");
+        let mut req = self
+            .http
             .request(method, url)
             .header("User-Agent", ua)
             .header("Accept", "application/json, text/plain, */*")
@@ -45,7 +49,16 @@ impl QuarkUc {
                 if same_origin { "same-origin" } else { "same-site" },
             )
             .header("Cookie", &self.cookie)
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30));
+        if !web_domain {
+            if let Some(ch) = p.sec_ch_ua {
+                req = req.header("Sec-Ch-Ua", ch);
+                req = req
+                    .header("Sec-Ch-Ua-Mobile", "?0")
+                    .header("Sec-Ch-Ua-Platform", "\"Windows\"");
+            }
+        }
+        req
     }
 
     /// 分享详情 URL：所有查询参数必须百分号编码。
@@ -355,14 +368,25 @@ fn parse_links(v: &Value, pan: PanKind, cookie: &str) -> Vec<DownloadLink> {
             }
             // 夸克/UC 的 CDN 会校验「取链身份」与「下载身份」一致：
             // 少了 Cookie 会直接 412（实测），所以下载请求必须带上同一份 Cookie。
-            let headers = vec![
+            let mut headers = vec![
                 ("User-Agent".to_string(), p.dl_ua.to_string()),
                 ("Referer".to_string(), p.referer.to_string()),
                 ("Origin".to_string(), p.origin.to_string()),
                 ("Cookie".to_string(), cookie.to_string()),
                 ("Accept".to_string(), "*/*".to_string()),
+                ("Accept-Language".to_string(), "zh-CN,zh;q=0.9,en;q=0.8".to_string()),
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+                ("Pragma".to_string(), "no-cache".to_string()),
+                ("Sec-Fetch-Dest".to_string(), "empty".to_string()),
+                ("Sec-Fetch-Mode".to_string(), "cors".to_string()),
+                ("Sec-Fetch-Site".to_string(), "same-site".to_string()),
                 ("Accept-Encoding".to_string(), "identity".to_string()),
             ];
+            if let Some(ch) = p.sec_ch_ua {
+                headers.push(("Sec-Ch-Ua".to_string(), ch.to_string()));
+                headers.push(("Sec-Ch-Ua-Mobile".to_string(), "?0".to_string()));
+                headers.push(("Sec-Ch-Ua-Platform".to_string(), "\"Windows\"".to_string()));
+            }
             Some(DownloadLink {
                 fid: it
                     .get("fid")

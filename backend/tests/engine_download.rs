@@ -399,3 +399,83 @@ async fn pause_stops_progress_and_resume_finishes() {
         .unwrap();
     assert_eq!(written, data.as_ref().to_vec(), "暂停续传后文件内容不一致");
 }
+
+/// 服务端忽略 Range（恒返回 200 整份）：引擎应自动降级为单连接，而不是报错。
+async fn spawn_no_range_server(data: Arc<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { continue };
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&data).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/norange.bin")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_when_server_ignores_range() {
+    let size = 1024 * 1024 + 321;
+    let data = Arc::new((0..size).map(|i| (i % 211) as u8).collect::<Vec<_>>());
+    let url = spawn_no_range_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 16));
+
+    let link = DownloadLink {
+        fid: "n".into(),
+        name: "norange.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+    };
+    let entry = FileEntry {
+        fid: "n".into(),
+        name: "norange.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let dest = tmp.path().join("out5");
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "norange.bin".into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        16,
+        StorageMode::Shared,
+    );
+
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match *task.status.read() {
+            TaskStatus::Done => break,
+            TaskStatus::Failed => panic!("不支持 Range 时不应失败: {}", task.error.read()),
+            _ => {}
+        }
+    }
+    assert_eq!(*task.status.read(), TaskStatus::Done);
+    let written = tokio::fs::read(dest.join("norange.bin")).await.unwrap();
+    assert_eq!(written, data.as_ref().to_vec());
+}

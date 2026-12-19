@@ -78,6 +78,7 @@ export const api = {
     dest_dir?: string
     conns?: number
     storage?: string
+    force?: boolean
   }) => request<{ tasks: TaskView[] }>('/api/tasks', { method: 'POST', body: JSON.stringify(body) }),
   pause: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/pause`, { method: 'POST' }),
   resume: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/resume`, { method: 'POST' }),
@@ -102,5 +103,5 @@ export const api = {
     ),
 
   meta: () =>
-    request<{ version: string; app_name: string; fnos: boolean }>('/api/meta'),
+    request<{ version: string; app_name: string; fnos: boolean; max_conns: number }>('/api/meta'),
 }

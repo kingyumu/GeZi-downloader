@@ -42,11 +42,15 @@ export default function SettingsPage({ settings, onSaved }: Props) {
   const [dirOpen, setDirOpen] = useState(false)
   const [version, setVersion] = useState('')
   const [resolvedDefault, setResolvedDefault] = useState('')
+  const [maxConns, setMaxConns] = useState(0)
 
   useEffect(() => {
     void api
       .meta()
-      .then((m) => setVersion(m.version))
+      .then((m) => {
+        setVersion(m.version)
+        setMaxConns(m.max_conns)
+      })
       .catch(() => {})
     void api
       .dirs('')
@@ -129,8 +133,16 @@ export default function SettingsPage({ settings, onSaved }: Props) {
             每网盘连接数
           </Space>
         }
-        extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>NAS 上建议 16–64</Typography.Text>}
+        extra={
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            NAS 上建议 16–64{maxConns > 0 ? ` · 全局上限 ${maxConns}` : ''}
+          </Typography.Text>
+        }
       >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          这是「每个任务」的连接数；所有任务共享一个全局上限（当前 {maxConns || '—'}），
+          同时下很多文件时总连接不会超过它。
+        </Typography.Paragraph>
         <Row gutter={[24, 8]}>
           {(['quark', 'uc', 'aliyun'] as const).map((pan) => {
             const value = form.conns[pan] ?? 32

@@ -43,6 +43,11 @@ start_process() {
     return 1
   fi
 
+  # 日志轮转：超过 5MB 就留一份
+  if [ -f "${LOG_FILE}" ] && [ "$(stat -c%s "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+    mv -f "${LOG_FILE}" "${LOG_FILE}.1"
+  fi
+
   log_msg "Starting gezi-backend ..."
   rm -f "$SOCKET_PATH"
   cd "${TRIM_APPDEST}" || return 1

@@ -179,6 +179,11 @@ pub struct Engine {
     pub db: Arc<Db>,
     pub http: reqwest::Client,
     pub cipher: Arc<crate::crypto::Cipher>,
+    /// 全局同时在飞的分片上限（跨任务）。NAS 上不设上限会被 63 个任务 × 64 连接打爆。
+    global_sem: Arc<tokio::sync::Semaphore>,
+    /// 同时处于下载态的任务数上限（其余排队），避免一次勾 63 个文件就起 63 个任务
+    task_slots: Arc<tokio::sync::Semaphore>,
+    pub max_global: usize,
     tasks: Arc<dashmap::DashMap<String, Arc<TaskHandle>>>,
     pub user_concurrency: usize,
 }
@@ -191,11 +196,24 @@ impl Engine {
         cipher: Arc<crate::crypto::Cipher>,
         max_conns: usize,
     ) -> Self {
+        let max_global = std::env::var("GEZI_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(192)
+            .max(8);
+        let max_tasks = std::env::var("GEZI_MAX_TASKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 32);
         Self {
             cfg,
             db,
             http,
             cipher,
+            global_sem: Arc::new(tokio::sync::Semaphore::new(max_global)),
+            task_slots: Arc::new(tokio::sync::Semaphore::new(max_tasks)),
+            max_global,
             tasks: Arc::new(dashmap::DashMap::new()),
             user_concurrency: max_conns,
         }
@@ -301,6 +319,8 @@ impl Engine {
     }
 
     async fn run(self: Arc<Self>, task: Arc<TaskHandle>) -> anyhow::Result<()> {
+        // 排队：拿不到任务槽位时保持 Queued，进度为 0，前端会显示「排队中」
+        let _slot = self.task_slots.clone().acquire_owned().await?;
         *task.status.write() = TaskStatus::Running;
         let link = task
             .links
@@ -320,12 +340,23 @@ impl Engine {
         }
 
         // 2. 规划分片
-        let conns = if task.storage == StorageMode::Sequential {
+        // 探测服务端是否真的支持 Range：不支持时只能单连接顺序下，
+        // 否则每个分片都拿到整份文件（原桌面端也有这条降级路径）。
+        let range_ok = probe_range(&self.http, &link).await;
+        let conns = if task.storage == StorageMode::Sequential || !range_ok {
             1
         } else {
             task.conns
         };
-        let chunk = (total / conns.max(1) as u64).clamp(MIN_CHUNK, MAX_CHUNK);
+        if !range_ok {
+            *task.status.write() = TaskStatus::Running;
+            tracing::info!("任务 {} 的服务端不支持 Range，降级为单连接顺序下载", task.id);
+        }
+        let chunk = if !range_ok {
+            total
+        } else {
+            (total / conns.max(1) as u64).clamp(MIN_CHUNK, MAX_CHUNK)
+        };
         let nchunks = total.div_ceil(chunk);
         task.chunks_total.store(nchunks as u32, Ordering::Relaxed);
 
@@ -374,13 +405,25 @@ impl Engine {
         });
 
         for (start, end) in pending {
-            let permit = sem.clone().acquire_owned().await?;
             let task = task.clone();
             let file = file.clone();
             let engine = self.clone();
             let progress = progress.clone();
+            let sem = sem.clone();
             joins.push(tokio::spawn(async move {
-                let _permit = permit;
+                // 先占全局配额，再占本任务配额：保证多任务并存时总量受控，
+                // 又不会让某个任务把全局名额全吃光（顺序固定，不会互相死锁）。
+                let _global = engine
+                    .global_sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("全局连接配额已关闭"))?;
+                let _permit = sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("任务连接配额已关闭"))?;
                 engine
                     .download_chunk(task, file, start, end, progress)
                     .await
@@ -566,11 +609,9 @@ impl Engine {
 
     fn current_link(&self, task: &TaskHandle) -> DownloadLink {
         let links = task.links.read();
-        let done = task.done.load(Ordering::Relaxed);
         links
-            .get((done as usize / (8 << 20)).min(links.len().saturating_sub(1)))
+            .first()
             .cloned()
-            .or_else(|| links.first().cloned())
             .unwrap_or(DownloadLink {
                 fid: String::new(),
                 name: String::new(),
@@ -595,6 +636,17 @@ impl Engine {
         let mut client = PanClient::new(task.pan, cred, self.http.clone()).await?;
         let mut share = r.share.clone();
         let links = client.download_links(&mut share, &r.entries).await?;
+        // 阿里会轮换 refresh_token：换链顺带拿到的新凭证必须回写
+        if let Some(updated) = client.updated_credential() {
+            if !updated.refresh_token.is_empty() {
+                let mut row = acc;
+                if let Ok(enc) = self.cipher.encrypt(&serde_json::to_string(&updated)?) {
+                    row.credential = enc;
+                    row.updated_at = now();
+                    let _ = self.db.upsert_account(task.uid, &row);
+                }
+            }
+        }
         if links.is_empty() {
             anyhow::bail!("重新取链失败：服务端未返回下载地址");
         }
@@ -664,6 +716,22 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         }
     }
     dir.join(name)
+}
+
+/// 服务端是否按 Range 返回 206
+async fn probe_range(http: &reqwest::Client, link: &DownloadLink) -> bool {
+    let mut req = http
+        .get(&link.url)
+        .header("Range", "bytes=0-0")
+        .header("Accept-Encoding", "identity")
+        .timeout(Duration::from_secs(20));
+    for (k, v) in &link.headers {
+        req = req.header(k, v);
+    }
+    match req.send().await {
+        Ok(r) => r.status().as_u16() == 206,
+        Err(_) => true, // 探测失败不阻断下载，按支持 Range 处理
+    }
 }
 
 async fn probe_size(http: &reqwest::Client, link: &DownloadLink) -> Option<u64> {

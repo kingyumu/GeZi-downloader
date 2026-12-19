@@ -57,9 +57,10 @@ struct Meta {
     app_name: &'static str,
     pans: Vec<Value>,
     fnos: bool,
+    max_conns: usize,
 }
 
-async fn meta(State(_st): State<Arc<AppState>>) -> Json<Meta> {
+async fn meta(State(st): State<Arc<AppState>>) -> Json<Meta> {
     Json(Meta {
         version: env!("CARGO_PKG_VERSION"),
         app_name: "si.diyu.gezi",
@@ -69,6 +70,7 @@ async fn meta(State(_st): State<Arc<AppState>>) -> Json<Meta> {
             json!({"kind":"aliyun","label":"阿里云盘","supported":true}),
         ],
         fnos: std::env::var_os("TRIM_APPDEST").is_some(),
+        max_conns: st.engine.max_global,
     })
 }
 
@@ -284,6 +286,7 @@ async fn check_account(
     let pan = PanKind::from_str(&acc.pan)?;
     let mut client = PanClient::new(pan, cred, st.http.clone()).await?;
     let info = client.account_info().await?;
+    persist_client_credential(&st, user.uid, &id, &client)?;
     Ok(Json(json!({ "ok": true, "name": info.name, "avatar": info.avatar })))
 }
 
@@ -334,7 +337,7 @@ async fn parse_share(
 ) -> AppResult<Json<ParseResult>> {
     st.prune_shares();
     let (pan, share_id, passcode, start_fid) = parse_share_input(&body.input)?;
-    let (mut client, _acc_id) = client_for(&st, user.uid, pan).await?;
+    let (mut client, acc_id) = client_for(&st, user.uid, pan).await?;
     let mut share = ShareRef::new(pan, share_id.clone(), passcode.clone());
     // 需要提取码的分享会在「换分享凭证」这一步就失败；此时不要直接报错，
     // 而是回一个 passcode_required，让前端弹出提取码输入框。
@@ -379,6 +382,7 @@ async fn parse_share(
         }
     };
 
+    persist_client_credential(&st, user.uid, &acc_id, &client)?;
     let key = uuid::Uuid::new_v4().simple().to_string();
     st.shares.insert(
         key.clone(),
@@ -440,9 +444,10 @@ async fn list_entries(
     let mut share = cached.share.clone();
     drop(cached);
 
-    let (mut client, _) = client_for(&st, user.uid, share.pan).await?;
+    let (mut client, acc_id) = client_for(&st, user.uid, share.pan).await?;
     let dir = if q.dir.is_empty() { "0" } else { q.dir.as_str() };
     let (entries, total) = client.list_share(&mut share, dir, q.page, q.size).await?;
+    persist_client_credential(&st, user.uid, &acc_id, &client)?;
     Ok(Json(EntriesResult {
         entries,
         total,
@@ -463,6 +468,9 @@ struct CreateTaskBody {
     conns: Option<usize>,
     #[serde(default)]
     storage: Option<String>,
+    /// 磁盘空间不足时，用户确认后强制开始
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Serialize)]
@@ -514,6 +522,25 @@ async fn create_tasks(
         s if s == "sequential" => crate::engine::StorageMode::Sequential,
         _ => crate::engine::StorageMode::Shared,
     };
+    // 下载前空间检查（原桌面版同款）：算不出来/查不到一律放行，宁可漏拦不可误挡
+    let need: u64 = body
+        .files
+        .iter()
+        .filter(|f| !f.is_dir)
+        .map(|f| f.size.max(0) as u64)
+        .sum();
+    if !body.force && need > 0 {
+        if let Ok(free) = fs2::available_space(&dest_dir) {
+            if need + 32 * 1024 * 1024 > free {
+                return Err(AppError::bad(format!(
+                    "磁盘空间不足：需要 {}，目标目录可用 {}。确认空间足够可以强制开始。",
+                    fmt_size(need),
+                    fmt_size(free)
+                )));
+            }
+        }
+    }
+
     let conns = body
         .conns
         .or_else(|| settings.conns.get(share.pan.as_str()).copied())
@@ -522,6 +549,7 @@ async fn create_tasks(
 
     let (mut client, acc_id) = client_for(&st, user.uid, share.pan).await?;
     let links = client.download_links(&mut share, &body.files).await?;
+    persist_client_credential(&st, user.uid, &acc_id, &client)?;
     if links.is_empty() {
         return Err(AppError::upstream("服务端没有返回下载地址"));
     }
@@ -641,55 +669,54 @@ async fn task_links(
     let link = links
         .first()
         .ok_or_else(|| AppError::NotFound("没有可用直链".into()))?;
+    let hdr = |name: &str| {
+        link.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let sh = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let text = match q.fmt.as_str() {
-        "curl" => format!(
-            "curl -L -o '{}' -H 'User-Agent: {}' -H 'Referer: {}' '{}'",
-            task.name,
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(""),
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(""),
-            link.url
-        ),
-        "aria2" => format!(
-            "{}\n  dir={}\n  out={}\n  header=User-Agent: {}\n  header=Referer: {}",
-            link.url,
-            task.dest_path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            task.name,
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(""),
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("")
-        ),
-        _ => format!(
-            "{}\nUser-Agent: {}\nReferer: {}\n",
-            link.url,
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or(""),
-            link.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
-                .map(|(_, v)| v.as_str())
-                .unwrap_or("")
-        ),
+        "curl" => {
+            let mut out = format!(
+                "curl -L -o {} \\\n",
+                sh(&task.name)
+            );
+            for (k, v) in &link.headers {
+                if k.eq_ignore_ascii_case("accept-encoding") {
+                    continue;
+                }
+                out.push_str(&format!("  -H {} \\\n", sh(&format!("{k}: {v}"))));
+            }
+            out.push_str(&format!("  {}\n", sh(&link.url)));
+            out
+        }
+        "aria2" => {
+            let mut out = format!("{}\n", link.url);
+            out.push_str(&format!(
+                "  dir={}\n  out={}\n",
+                task.dest_path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                task.name
+            ));
+            for (k, v) in &link.headers {
+                if k.eq_ignore_ascii_case("accept-encoding") {
+                    continue;
+                }
+                out.push_str(&format!("  header={k}: {v}\n"));
+            }
+            out
+        }
+        _ => {
+            let mut out = format!("{}\n", link.url);
+            for (k, v) in &link.headers {
+                out.push_str(&format!("{k}: {v}\n"));
+            }
+            out
+        }
     };
     Ok((
         [
@@ -928,5 +955,53 @@ fn is_writable(dir: &std::path::Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// 阿里云盘会轮换 refresh_token：任何一次请求后都要把最新凭证回写，
+/// 否则下次用旧 token 刷新会被判 invalid_grant。
+fn persist_client_credential(
+    st: &AppState,
+    uid: i64,
+    account_id: &str,
+    client: &PanClient,
+) -> AppResult<()> {
+    let Some(cred) = client.updated_credential() else {
+        return Ok(());
+    };
+    let Some(mut row) = st.db.get_account(uid, account_id)? else {
+        return Ok(());
+    };
+    let old: Credential = serde_json::from_str(&st.cipher.decrypt(&row.credential)?)?;
+    let changed = old.refresh_token != cred.refresh_token
+        || old.access_token != cred.access_token
+        || (cred.expires_at > 0 && (cred.expires_at - old.expires_at).abs() > 60);
+    if !changed {
+        return Ok(());
+    }
+    row.credential = st.cipher.encrypt(&serde_json::to_string(&cred)?)?;
+    if !cred.name.is_empty() {
+        row.name = cred.name.clone();
+    }
+    if !cred.avatar.is_empty() {
+        row.avatar = cred.avatar.clone();
+    }
+    row.updated_at = crate::engine::now();
+    st.db.upsert_account(uid, &row)?;
+    Ok(())
+}
+
+fn fmt_size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
     }
 }

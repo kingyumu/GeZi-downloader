@@ -69,7 +69,7 @@ function iconFor(name: string, isDir: boolean) {
 }
 
 export default function Home({ accounts, settings, onTasksCreated, goAccounts, goTasks }: Props) {
-  const { message } = AntApp.useApp()
+  const { message, modal } = AntApp.useApp()
   const [input, setInput] = useState('')
   const [parsing, setParsing] = useState(false)
   const [result, setResult] = useState<ParseResult | null>(null)
@@ -205,7 +205,7 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
     [selectedRows],
   )
 
-  const startDownload = async () => {
+  const startDownload = async (force = false) => {
     if (!result) return
     if (!selectedRows.length) {
       message.warning('请先勾选要下载的文件')
@@ -217,12 +217,25 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
         share_key: result.share_key,
         files: selectedRows,
         dest_dir: destDir,
+        force,
       })
-      message.success(`已创建 ${r.tasks.length} 个下载任务`);
+      message.success(`已创建 ${r.tasks.length} 个下载任务`)
       onTasksCreated()
       goTasks()
     } catch (e) {
-      message.error((e as Error).message)
+      const msg = (e as Error).message
+      if (!force && msg.includes('磁盘空间不足')) {
+        modal.confirm({
+          title: '目标磁盘空间可能不足',
+          content: msg,
+          okText: '仍然下载',
+          cancelText: '取消',
+          okButtonProps: { danger: true },
+          onOk: () => startDownload(true),
+        })
+      } else {
+        message.error(msg)
+      }
     } finally {
       setCreating(false)
     }
@@ -432,7 +445,7 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
             loading={loadingEntries}
             dataSource={entries}
             columns={columns}
-            pagination={{ pageSize: 50, hideOnSinglePage: true, showSizeChanger: false }}
+            pagination={{ pageSize: 100, hideOnSinglePage: true, showSizeChanger: false }}
             rowSelection={{
               selectedRowKeys: selected,
               onChange: (keys, rows) => {
@@ -493,7 +506,7 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
                 icon={<CloudDownloadOutlined />}
                 loading={creating}
                 disabled={!selectedRows.length}
-                onClick={startDownload}
+                onClick={() => startDownload()}
               >
                 开始下载
               </Button>

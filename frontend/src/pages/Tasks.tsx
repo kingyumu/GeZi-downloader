@@ -18,12 +18,13 @@ import {
   Modal,
   Popconfirm,
   Progress,
+  Segmented,
   Space,
   Tag,
   Tooltip,
   Typography,
 } from 'antd'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { api } from '../api'
 import type { TaskView } from '../types'
 import { fmtBytes, fmtSpeed, isPlayable, panMeta, timeAgo } from '../util'
@@ -51,6 +52,45 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
   const { message } = AntApp.useApp()
   const [playing, setPlaying] = useState<TaskView | null>(null)
   const [busy, setBusy] = useState<string>('')
+  const [filter, setFilter] = useState<'all' | 'active' | 'done' | 'failed'>('all')
+
+  const counts = useMemo(
+    () => ({
+      all: tasks.length,
+      active: tasks.filter((t) => t.status === 'running' || t.status === 'queued' || t.status === 'paused').length,
+      done: tasks.filter((t) => t.status === 'done').length,
+      failed: tasks.filter((t) => t.status === 'failed' || t.status === 'canceled').length,
+    }),
+    [tasks],
+  )
+
+  const shown = useMemo(
+    () =>
+      tasks.filter((t) => {
+        if (filter === 'all') return true
+        if (filter === 'active') return t.status === 'running' || t.status === 'queued' || t.status === 'paused'
+        if (filter === 'done') return t.status === 'done'
+        return t.status === 'failed' || t.status === 'canceled'
+      }),
+    [tasks, filter],
+  )
+
+  const clearDone = async () => {
+    const done = tasks.filter((t) => t.status === 'done')
+    for (const t of done) {
+      await api.removeTask(t.id, false).catch(() => {})
+    }
+    message.success(`已清理 ${done.length} 条已完成任务`)
+    onChanged()
+  }
+
+  const fmtEta = (remain: number, speed: number) => {
+    if (speed <= 0 || remain <= 0) return ''
+    const sec = Math.round(remain / speed)
+    if (sec < 60) return `${sec} 秒`
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`
+    return `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分`
+  }
 
   const act = async (id: string, fn: () => Promise<unknown>, ok: string) => {
     setBusy(id)
@@ -102,7 +142,31 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
-      {tasks.map((t) => {
+      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+        <Segmented
+          value={filter}
+          onChange={(v) => setFilter(v as typeof filter)}
+          options={[
+            { label: `全部 ${counts.all}`, value: 'all' },
+            { label: `进行中 ${counts.active}`, value: 'active' },
+            { label: `已完成 ${counts.done}`, value: 'done' },
+            { label: `失败 ${counts.failed}`, value: 'failed' },
+          ]}
+        />
+        {counts.done > 0 && (
+          <Button size="small" onClick={clearDone}>
+            清理已完成
+          </Button>
+        )}
+      </div>
+
+      {shown.length === 0 && (
+        <Card variant="outlined">
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="这个筛选条件下没有任务" />
+        </Card>
+      )}
+
+      {shown.map((t) => {
         const percent = t.total > 0 ? Math.min(100, Math.round((t.done / t.total) * 1000) / 10) : 0
         const st = statusMeta[t.status]
         const meta = panMeta[t.pan]
@@ -156,6 +220,9 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
                     {fmtBytes(t.done)} / {fmtBytes(t.total)}
                   </span>
                   {t.status === 'running' && <span>速度 {fmtSpeed(t.speed)}</span>}
+                  {t.status === 'running' && fmtEta(t.total - t.done, t.speed) && (
+                    <span>剩余约 {fmtEta(t.total - t.done, t.speed)}</span>
+                  )}
                   {t.chunks_total > 0 && (
                     <span>
                       分片 {t.chunks_done}/{t.chunks_total}

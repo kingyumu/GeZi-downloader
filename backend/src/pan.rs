@@ -54,10 +54,15 @@ pub struct Profile {
     pub referer: &'static str,
     pub origin: &'static str,
     pub query: &'static [(&'static str, &'static str)],
+    /// 与 UA 自洽的 Sec-Ch-Ua（UC 客户端身份需要；网页域不能带）
+    pub sec_ch_ua: Option<&'static str>,
 }
 
 const QUARK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
-const UC_API_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/1.8.8 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
+// 与上游 PanClientProfile 逐字一致：Channel 必须是 ucpan_other_ch，
+// Sec-Ch-Ua 里的 Chromium 版本必须和 UA 对得上，否则等于自证非客户端。
+const UC_API_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/ucpan_other_ch";
+const UC_SEC_CH_UA: &str = "\"Not=A?Brand\";v=\"99\", \"Chromium\";v=\"100\", \"Google Chrome\";v=\"100\"";
 const UC_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 pub const ALIYUN_API_BASE: &str = "https://api.aliyundrive.com";
@@ -74,6 +79,7 @@ impl PanKind {
                 referer: "https://pan.quark.cn/",
                 origin: "https://pan.quark.cn",
                 query: &[("pr", "ucpro"), ("fr", "pc"), ("sys", "win32"), ("ve", "3.14.2")],
+                sec_ch_ua: None,
             },
             PanKind::Uc => Profile {
                 api_base: "https://pc-api.uc.cn",
@@ -82,16 +88,18 @@ impl PanKind {
                 dl_ua: UC_API_UA,
                 referer: "https://drive.uc.cn/",
                 origin: "https://drive.uc.cn",
-                query: &[("pr", "UCBrowser"), ("fr", "pc")],
+                query: &[("pr", "UCBrowser"), ("fr", "pc"), ("sys", "win32"), ("ve", "1.8.8")],
+                sec_ch_ua: Some(UC_SEC_CH_UA),
             },
             PanKind::Aliyun => Profile {
                 api_base: ALIYUN_API_BASE,
                 account_url: "https://api.aliyundrive.com/v2/user/get",
-                api_ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                dl_ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                api_ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                dl_ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 referer: "https://www.alipan.com/",
                 origin: "https://www.alipan.com",
                 query: &[],
+                sec_ch_ua: None,
             },
         }
     }
