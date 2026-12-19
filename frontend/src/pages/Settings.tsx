@@ -19,6 +19,7 @@ import {
   Segmented,
   Slider,
   Space,
+  Switch,
   Tag,
   Typography,
 } from 'antd'
@@ -209,6 +210,33 @@ export default function SettingsPage({ settings, onSaved }: Props) {
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           所有任务共享的下载速率上限，0 表示不限速。NAS 上夜间下载时建议设一个上限，避免占满带宽。
         </Typography.Text>
+      </Card>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <ThunderboltOutlined />
+            阿里云盘转存（实验）
+          </Space>
+        }
+        extra={
+          <Tag color={form.aliyun_transfer ? 'orange' : 'default'} style={{ borderRadius: 20 }}>
+            {form.aliyun_transfer ? '已开启' : '关闭'}
+          </Tag>
+        }
+      >
+        <Space align="start">
+          <Switch
+            checked={!!form.aliyun_transfer}
+            onChange={(v) => setForm((f) => ({ ...f, aliyun_transfer: v }))}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12, maxWidth: 720 }}>
+            免转存失败时，改为把文件临时转存到你的阿里云盘（GeZi/task-xxxx 目录）再取直链，下载结束后自动清理。
+            需要阿里账号允许创建目录；下载中断时临时目录可能残留，可在网盘里手动删除。
+            该能力尚未用真实阿里账号验证，默认关闭。
+          </Typography.Text>
+        </Space>
       </Card>
 
       <Card

@@ -180,6 +180,9 @@ pub struct DownloadLink {
     pub md5: String,
     #[serde(default)]
     pub sha1: String,
+    /// 阿里转存：下载结束后要清理的临时目录 id
+    #[serde(default)]
+    pub stored_folder: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -208,6 +211,15 @@ pub struct Credential {
     pub name: String,
     #[serde(default)]
     pub avatar: String,
+    // ---- 阿里设备会话（secp256k1，本地生成后持久化）----
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_private_key: String,
+    #[serde(default)]
+    pub device_signature: String,
+    #[serde(default)]
+    pub device_expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -106,6 +106,7 @@ async fn downloads_multipart_file_with_correct_bytes() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "f1".into(),
@@ -169,6 +170,7 @@ async fn sequential_mode_writes_correct_file() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "f".into(),
@@ -223,6 +225,7 @@ async fn bad_link_fails_gracefully() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "f".into(),
@@ -341,6 +344,7 @@ async fn pause_stops_progress_and_resume_finishes() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "p".into(),
@@ -455,6 +459,7 @@ async fn falls_back_when_server_ignores_range() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "n".into(),
@@ -517,6 +522,7 @@ async fn restores_paused_task_from_db_and_resumes() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "r".into(),
@@ -536,6 +542,7 @@ async fn restores_paused_task_from_db_and_resumes() {
         name: "restored.bin".into(),
         dest_dir: dest_dir.display().to_string(),
         dest_path: dest_path.display().to_string(),
+        cleanup_folders: vec![],
     };
     // 先造一行"上次没下完"的记录
     db.upsert_task(&TaskRow {
@@ -634,6 +641,7 @@ async fn auto_retries_after_failure() {
         headers: vec![],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let entry = FileEntry {
         fid: "x".into(),

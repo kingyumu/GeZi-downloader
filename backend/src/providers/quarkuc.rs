@@ -488,6 +488,7 @@ fn parse_links(v: &Value, pan: PanKind, cookie: &str) -> Vec<DownloadLink> {
                 // （同一份正确文件算 448d…，接口字段是 c3b4…），不能拿来判失败。
                 md5: String::new(),
                 sha1: String::new(),
+                stored_folder: String::new(),
             })
         })
         .collect()

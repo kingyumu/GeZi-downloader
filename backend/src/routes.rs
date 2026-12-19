@@ -114,6 +114,9 @@ pub struct Settings {
     /// 全局限速（KB/s，0 = 不限）
     #[serde(default)]
     pub max_speed_kbps: u32,
+    /// 阿里云盘：免转存失败时是否转存到自己网盘再取链（实验）
+    #[serde(default)]
+    pub aliyun_transfer: bool,
 }
 
 fn default_conns() -> HashMap<String, usize> {
@@ -139,6 +142,7 @@ impl Default for Settings {
             theme: default_theme(),
             default_accounts: HashMap::new(),
             max_speed_kbps: 0,
+            aliyun_transfer: false,
         }
     }
 }
@@ -234,7 +238,9 @@ async fn add_account(
         }
     }
 
-    let mut client = PanClient::new(pan, cred.clone(), st.http.clone()).await?;
+    let mut client =
+        PanClient::new(pan, cred.clone(), st.http.clone(), crate::providers::PanOptions::default())
+            .await?;
     let info = client
         .account_info()
         .await
@@ -295,7 +301,8 @@ async fn check_account(
         .ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
     let cred: Credential = serde_json::from_str(&st.cipher.decrypt(&acc.credential)?)?;
     let pan = PanKind::from_str(&acc.pan)?;
-    let mut client = PanClient::new(pan, cred, st.http.clone()).await?;
+    let mut client =
+        PanClient::new(pan, cred, st.http.clone(), crate::providers::PanOptions::default()).await?;
     let info = client.account_info().await?;
     persist_client_credential(&st, user.uid, &id, &client)?;
     Ok(Json(json!({ "ok": true, "name": info.name, "avatar": info.avatar })))
@@ -334,14 +341,21 @@ async fn client_for(
             pan.label()
         )));
     }
-    let preferred = load_settings(st, uid)
-        .ok()
-        .and_then(|s| s.default_accounts.get(pan.as_str()).cloned());
+    let settings = load_settings(st, uid).unwrap_or_default();
+    let preferred = settings.default_accounts.get(pan.as_str()).cloned();
     let acc = preferred
         .and_then(|id| candidates.iter().find(|a| a.id == id).cloned())
         .unwrap_or_else(|| candidates[0].clone());
     let cred: Credential = serde_json::from_str(&st.cipher.decrypt(&acc.credential)?)?;
-    let client = PanClient::new(pan, cred, st.http.clone()).await?;
+    let client = PanClient::new(
+        pan,
+        cred,
+        st.http.clone(),
+        crate::providers::PanOptions {
+            aliyun_transfer: settings.aliyun_transfer,
+        },
+    )
+    .await?;
     Ok((client, acc.id))
 }
 
@@ -1026,6 +1040,8 @@ fn persist_client_credential(
     let changed = old.refresh_token != cred.refresh_token
         || old.access_token != cred.access_token
         || old.cookie != cred.cookie
+        || old.device_id != cred.device_id
+        || old.device_signature != cred.device_signature
         || (cred.expires_at > 0 && (cred.expires_at - old.expires_at).abs() > 60);
     if !changed {
         return Ok(());

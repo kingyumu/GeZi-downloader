@@ -52,6 +52,7 @@ export interface Settings {
   theme: 'auto' | 'light' | 'dark'
   default_accounts?: Record<string, string>
   max_speed_kbps?: number
+  aliyun_transfer?: boolean
 }
 
 export interface ParseResult {

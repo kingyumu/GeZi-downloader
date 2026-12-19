@@ -1,6 +1,7 @@
 // GeZi for fnOS —— 网盘客户端入口
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pub mod aliyun;
+pub mod aliyun_sign;
 pub mod quarkuc;
 
 use crate::error::{AppError, AppResult};
@@ -13,6 +14,13 @@ pub struct PanClient {
     inner: Inner,
 }
 
+/// 创建客户端时的可选行为开关
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PanOptions {
+    /// 阿里云盘：免转存失败时是否走「转存到自己网盘再取链」
+    pub aliyun_transfer: bool,
+}
+
 enum Inner {
     QuarkUc(quarkuc::QuarkUc),
     Aliyun(aliyun::AliyunClient),
@@ -23,10 +31,11 @@ impl PanClient {
         pan: PanKind,
         cred: Credential,
         http: reqwest::Client,
+        opts: PanOptions,
     ) -> AppResult<Self> {
         let inner = match pan {
             PanKind::Aliyun => {
-                let c = aliyun::AliyunClient::new(http, cred.clone()).await?;
+                let c = aliyun::AliyunClient::new(http, cred.clone(), opts.aliyun_transfer).await?;
                 Inner::Aliyun(c)
             }
             _ => Inner::QuarkUc(quarkuc::QuarkUc::new(pan, cred.cookie.clone(), http)),
@@ -70,6 +79,14 @@ impl PanClient {
         match &mut self.inner {
             Inner::QuarkUc(c) => c.download_links(share, entries).await,
             Inner::Aliyun(c) => c.download_links(share, entries).await,
+        }
+    }
+
+    /// 清理阿里转存留下的临时目录（best-effort）
+    pub async fn cleanup_folder(&mut self, folder_id: &str) -> AppResult<()> {
+        match &mut self.inner {
+            Inner::Aliyun(c) => c.cleanup_folder(folder_id).await,
+            _ => Ok(()),
         }
     }
 

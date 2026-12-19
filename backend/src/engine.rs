@@ -114,6 +114,8 @@ pub struct TaskHandle {
     pub etag: RwLock<Option<String>>,
     /// 已提前取到 moov（未下完也能播）
     pub moov_ready: AtomicBool,
+    /// 阿里转存临时目录（结束后清理）
+    pub cleanup_folders: RwLock<Vec<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -127,6 +129,9 @@ pub struct TaskSpec {
     pub name: String,
     pub dest_dir: String,
     pub dest_path: String,
+    /// 阿里转存留下的临时目录（下载结束后清理）
+    #[serde(default)]
+    pub cleanup_folders: Vec<String>,
 }
 
 pub struct LinkRefresher {
@@ -336,6 +341,11 @@ impl Engine {
             .max(entries.iter().map(|e| e.size.max(0) as u64).max().unwrap_or(0));
         let conns = conns.clamp(1, 128);
 
+        let cleanup_folders: Vec<String> = links
+            .iter()
+            .map(|l| l.stored_folder.clone())
+            .filter(|f| !f.is_empty())
+            .collect();
         let spec = TaskSpec {
             files: entries.clone(),
             links: links.clone(),
@@ -346,6 +356,7 @@ impl Engine {
             name: safe_name.clone(),
             dest_dir: dest_dir.display().to_string(),
             dest_path: dest_path.display().to_string(),
+            cleanup_folders: cleanup_folders.clone(),
         };
         let handle = Arc::new(TaskHandle {
             id: id.clone(),
@@ -380,6 +391,7 @@ impl Engine {
             retry_rounds: AtomicU32::new(0),
             etag: RwLock::new(None),
             moov_ready: AtomicBool::new(false),
+            cleanup_folders: RwLock::new(cleanup_folders),
         });
 
         self.tasks.insert(id, handle.clone());
@@ -433,7 +445,59 @@ impl Engine {
                 }
             }
             task.started.store(false, Ordering::SeqCst);
+            engine.cleanup_transferred(&task).await;
         });
+    }
+
+    /// 阿里转存副本清理：任务终态后删掉临时目录，避免留在用户网盘
+    async fn cleanup_transferred(self: &Arc<Self>, task: &TaskHandle) {
+        let folders = task.cleanup_folders.read().clone();
+        if folders.is_empty() {
+            return;
+        }
+        let account_id = task
+            .refresher
+            .read()
+            .as_ref()
+            .map(|r| r.account_id.clone())
+            .unwrap_or_default();
+        if account_id.is_empty() {
+            return;
+        }
+        let acc = match self.db.get_account(task.uid, &account_id) {
+            Ok(Some(a)) => a,
+            _ => return,
+        };
+        let cred = match self
+            .cipher
+            .decrypt(&acc.credential)
+            .ok()
+            .and_then(|j| serde_json::from_str::<crate::pan::Credential>(&j).ok())
+        {
+            Some(c) => c,
+            None => return,
+        };
+        let mut client = match PanClient::new(
+            task.pan,
+            cred,
+            self.http.clone(),
+            crate::providers::PanOptions::default(),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        for f in &folders {
+            if client.cleanup_folder(f).await.is_ok() {
+                tracing::info!("已清理阿里转存目录 {f}");
+            }
+        }
+        task.cleanup_folders.write().clear();
+        if let Some(spec) = task.spec.write().as_mut() {
+            spec.cleanup_folders.clear();
+        }
+        self.persist(task);
     }
 
     /// 把任务当前状态写进数据库（终态不写）
@@ -478,6 +542,7 @@ impl Engine {
                 continue;
             };
             let pan = crate::pan::PanKind::from_str(&row.pan).unwrap_or(crate::pan::PanKind::Quark);
+            let cleanup_folders = spec.cleanup_folders.clone();
             let dest_path = PathBuf::from(&spec.dest_path);
             let handle = Arc::new(TaskHandle {
                 id: row.id.clone(),
@@ -512,6 +577,7 @@ impl Engine {
                 retry_rounds: AtomicU32::new(0),
                 etag: RwLock::new(None),
                 moov_ready: AtomicBool::new(false),
+                cleanup_folders: RwLock::new(cleanup_folders),
             });
             self.tasks.insert(row.id, handle);
             count += 1;
@@ -991,6 +1057,7 @@ impl Engine {
                 headers: vec![],
                 md5: String::new(),
                 sha1: String::new(),
+                stored_folder: String::new(),
             })
     }
 
@@ -1006,7 +1073,13 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("账号已删除，无法重新取链"))?;
         let cred: crate::pan::Credential =
             serde_json::from_str(&self.db_cipher().decrypt(&acc.credential)?)?;
-        let mut client = PanClient::new(task.pan, cred, self.http.clone()).await?;
+        let mut client = PanClient::new(
+            task.pan,
+            cred,
+            self.http.clone(),
+            crate::providers::PanOptions::default(),
+        )
+        .await?;
         // 先续期 __puus（直链过期常常是 Cookie 也过期了）
         let _ = client.refresh_web_cookie().await;
         let mut share = r.share.clone();

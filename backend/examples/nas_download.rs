@@ -127,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         ],
         md5: String::new(),
         sha1: String::new(),
+        stored_folder: String::new(),
     };
     let task = engine.spawn(
         1000,
