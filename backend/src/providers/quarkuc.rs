@@ -48,14 +48,36 @@ impl QuarkUc {
             .timeout(Duration::from_secs(30))
     }
 
-    fn detail_url(&self) -> String {
+    /// 分享详情 URL：所有查询参数必须百分号编码。
+    /// stoken 是 base64，里面会有 `+` / `=` / `/`，直接拼进 URL 会被服务端
+    /// 当成空格解出「非法token」（实测踩过）。
+    fn detail_url(&self, share: &ShareRef, dir: &str, page: u32, size: u32) -> String {
         let p = self.profile();
         let path = if self.pan == PanKind::Uc {
             "/1/clouddrive/share/sharepage/v2/detail"
         } else {
             "/1/clouddrive/share/sharepage/detail"
         };
-        format!("{}{}?pr={}&fr=pc", p.api_base, path, p.query[0].1)
+        let mut u = url::Url::parse(&format!("{}{}", p.api_base, path))
+            .expect("api base 一定是合法 URL");
+        {
+            let mut qp = u.query_pairs_mut();
+            qp.append_pair("pr", p.query[0].1)
+                .append_pair("fr", "pc")
+                .append_pair("pwd_id", &share.share_id)
+                .append_pair("stoken", &share.stoken)
+                .append_pair("pdir_fid", dir)
+                .append_pair("force", "0")
+                .append_pair("_page", &page.to_string())
+                .append_pair("_size", &size.to_string())
+                .append_pair("_fetch_banner", "0")
+                .append_pair("_fetch_share", "0")
+                .append_pair("_fetch_total", "1")
+                .append_pair("_sort", "file_type:asc,updated_at:desc")
+                .append_pair("ver", "2")
+                .append_pair("fetch_share_full_path", "0");
+        }
+        u.to_string()
     }
 
     async fn get_json(&self, url: &str, ctx: &str) -> AppResult<Value> {
@@ -199,9 +221,8 @@ impl QuarkUc {
         self.ensure_share_token(share).await?;
         let dir = if dir_fid.is_empty() { "0" } else { dir_fid };
         let size = if size == 0 { PAGE_SIZE } else { size };
-        let p = self.profile();
 
-        let url = self.detail_url();
+        let url = self.detail_url(share, dir, page, size);
         let v = if self.pan == PanKind::Uc {
             let body = json!({
                 "pwd_id": share.share_id,
@@ -217,25 +238,11 @@ impl QuarkUc {
                 "ver": 2,
                 "fetch_share_full_path": 0,
             });
-            // UC 的查询串也要带上分页参数
-            let full = format!(
-                "{}&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page={}&_size={}\
-                 &_fetch_banner=0&_fetch_share=0&_fetch_total=1\
-                 &_sort=file_type:asc,updated_at:desc&ver=2&fetch_share_full_path=0",
-                url, share.share_id, share.stoken, dir, page, size
-            );
-            self.post_json(&full, body, "读取分享列表").await?
+            self.post_json(&url, body, "读取分享列表").await?
         } else {
-            let full = format!(
-                "{}&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page={}&_size={}\
-                 &_fetch_banner=0&_fetch_share=0&_fetch_total=1\
-                 &_sort=file_type:asc,updated_at:desc&ver=2&fetch_share_full_path=0",
-                url, share.share_id, share.stoken, dir, page, size
-            );
-            self.get_json(&full, "读取分享列表").await?
+            self.get_json(&url, "读取分享列表").await?
         };
 
-        let _ = p;
         let list = v
             .get("data")
             .and_then(|d| d.get("list"))
@@ -302,6 +309,11 @@ impl QuarkUc {
     }
 }
 
+/// 夸克/UC 的时间字段有时是毫秒（13 位），有时是秒；统一成秒。
+fn to_secs(v: i64) -> i64 {
+    if v > 1_000_000_000_000 { v / 1000 } else { v }
+}
+
 fn normalize_entry(it: &Value) -> FileEntry {
     FileEntry {
         fid: it
@@ -322,7 +334,7 @@ fn normalize_entry(it: &Value) -> FileEntry {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        updated_at: i64_at(it, &["updated_at"]),
+        updated_at: to_secs(i64_at(it, &["updated_at"])),
     }
 }
 
