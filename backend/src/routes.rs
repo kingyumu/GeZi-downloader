@@ -336,7 +336,23 @@ async fn parse_share(
     let (pan, share_id, passcode, start_fid) = parse_share_input(&body.input)?;
     let (mut client, _acc_id) = client_for(&st, user.uid, pan).await?;
     let mut share = ShareRef::new(pan, share_id.clone(), passcode.clone());
-    client.ensure_share_token(&mut share).await?;
+    // 需要提取码的分享会在「换分享凭证」这一步就失败；此时不要直接报错，
+    // 而是回一个 passcode_required，让前端弹出提取码输入框。
+    if let Err(e) = client.ensure_share_token(&mut share).await {
+        if passcode.is_empty() {
+            return Ok(Json(ParseResult {
+                share_key: String::new(),
+                pan,
+                pan_label: pan.label().into(),
+                share_id,
+                entries: vec![],
+                total: 0,
+                passcode_required: true,
+                dir_fid: start_fid.clone(),
+            }));
+        }
+        return Err(e);
+    }
 
     // 分享本身可能自带子目录（链接里带 32 位 fid）
     let dir = if start_fid.is_empty() {
