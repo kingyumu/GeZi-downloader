@@ -44,6 +44,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/history", get(list_history).delete(clear_history))
         .route("/history/{id}", delete(delete_history))
         .route("/dirs", get(list_dirs))
+        .route("/diag", get(diagnostics))
 }
 
 // ---------------- 基础 ----------------
@@ -817,7 +818,9 @@ async fn stream_task(
 
     let mut file = tokio::fs::File::open(&path).await?;
     let len = file.metadata().await?.len();
-    let mime = mime_for(&path);
+    // 下载中的临时文件叫 xxx.mp4.gezi-part，MIME 必须按最终文件名判断，
+    // 否则浏览器拿到 application/octet-stream 会拒绝播放。
+    let mime = mime_for(&task.dest_path);
 
     // 解析 Range
     let range = headers
@@ -1052,4 +1055,122 @@ fn fmt_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[i])
     }
+}
+
+// ---------------- 诊断包 ----------------
+
+async fn diagnostics(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Response> {
+    use std::io::Write;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut put = |name: &str, data: &str| -> anyhow::Result<()> {
+            zip.start_file(name, opts)?;
+            zip.write_all(data.as_bytes())?;
+            Ok(())
+        };
+
+        let meta = json!({
+            "version": st.version,
+            "arch": std::env::consts::ARCH,
+            "os": std::env::consts::OS,
+            "gateway_prefix": st.cfg.gateway_prefix,
+            "data_root": st.cfg.data_root.display().to_string(),
+            "etc_dir": st.cfg.etc_dir.display().to_string(),
+            "max_conns": st.engine.max_global,
+            "rate_limit": st.engine.rate_limit(),
+            "uid": user.uid,
+        });
+        put("meta.json", &serde_json::to_string_pretty(&meta)?)?;
+
+        let settings = load_settings(&st, user.uid)?;
+        put("settings.json", &serde_json::to_string_pretty(&settings)?)?;
+
+        // 账号只导出摘要，绝不包含凭证
+        let accounts: Vec<Value> = st
+            .db
+            .list_accounts(user.uid)?
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "pan": a.pan,
+                    "name": a.name,
+                    "updated_at": a.updated_at,
+                    "has_credential": !a.credential.is_empty(),
+                })
+            })
+            .collect();
+        put("accounts.json", &serde_json::to_string_pretty(&accounts)?)?;
+
+        let tasks = st.engine.list(user.uid);
+        put("tasks.json", &serde_json::to_string_pretty(&tasks)?)?;
+
+        let mut sys = String::new();
+        if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
+            sys.push_str(&format!("loadavg: {load}"));
+        }
+        if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
+            for line in mem.lines().filter(|l| {
+                l.starts_with("MemTotal") || l.starts_with("MemAvailable") || l.starts_with("SwapTotal")
+            }) {
+                sys.push_str(line);
+                sys.push('\n');
+            }
+        }
+        if let Ok(free) = fs2::available_space(&st.cfg.data_root) {
+            sys.push_str(&format!("data_root_free_bytes: {free}\n"));
+        }
+        put("system.txt", &sys)?;
+
+        // 日志只取末尾，且做一次简单脱敏
+        let log_path = std::env::var("TRIM_PKGVAR")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("app.log"))
+            .unwrap_or_else(|_| st.cfg.etc_dir.join("app.log"));
+        let mut log_text = String::new();
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            let tail: Vec<&str> = text.lines().rev().take(2000).collect();
+            for line in tail.into_iter().rev() {
+                let masked = line
+                    .split_whitespace()
+                    .map(|w| {
+                        if w.contains("__puus=") || w.to_lowercase().contains("cookie:") {
+                            "[redacted]"
+                        } else {
+                            w
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                log_text.push_str(&masked);
+                log_text.push('\n');
+            }
+        }
+        put("app.log", &log_text)?;
+        put(
+            "README.txt",
+            "鸽子下载诊断包\n包含：版本与路径、设置、账号摘要（不含凭证）、任务快照、系统负载、日志末尾 2000 行。\n分享给开发者前请自行确认无敏感信息。\n",
+        )?;
+        zip.finish()?;
+    }
+
+    let filename = format!(
+        "gezi-diag-{}.zip",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let mut resp = Response::new(Body::from(buf.into_inner()));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
+    );
+    Ok(resp)
 }

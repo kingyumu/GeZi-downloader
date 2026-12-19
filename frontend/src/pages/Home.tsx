@@ -261,6 +261,30 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
     },
   ]
 
+  const selectAllFiles = async () => {
+    if (!result) return
+    setLoadingEntries(true)
+    try {
+      const all: FileEntry[] = []
+      let page = 1
+      // 后端按页取，一页 100，最多取 20 页（2000 项）
+      for (; page <= 20; page++) {
+        const r = await api.entries(result.share_key, currentDir, page, 100)
+        all.push(...r.entries)
+        if (r.entries.length < 100 || all.length >= r.total) break
+      }
+      const files = all.filter((e) => !e.is_dir)
+      setEntries((prev) => (prev.length >= all.length ? prev : all))
+      setSelected(files.map((f) => f.fid))
+      setSelectedRows(files)
+      message.success(`已选中当前目录 ${files.length} 个文件`)
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setLoadingEntries(false)
+    }
+  }
+
   const totalSelected = useMemo(
     () => selectedRows.reduce((s, r) => s + (r.size || 0), 0),
     [selectedRows],
@@ -606,6 +630,19 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
             }}
           >
             <Space wrap>
+              <Button size="small" onClick={selectAllFiles}>
+                全选文件
+              </Button>
+              <Button
+                size="small"
+                disabled={!selectedRows.length}
+                onClick={() => {
+                  setSelected([])
+                  setSelectedRows([])
+                }}
+              >
+                取消选择
+              </Button>
               <Typography.Text strong>
                 已选 {selectedRows.length} 个文件
               </Typography.Text>

@@ -53,6 +53,7 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
   const [playing, setPlaying] = useState<TaskView | null>(null)
   const [busy, setBusy] = useState<string>('')
   const [filter, setFilter] = useState<'all' | 'active' | 'done' | 'failed'>('all')
+  const [limit, setLimit] = useState(30)
 
   const counts = useMemo(
     () => ({
@@ -145,7 +146,10 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
         <Segmented
           value={filter}
-          onChange={(v) => setFilter(v as typeof filter)}
+          onChange={(v) => {
+          setFilter(v as typeof filter)
+          setLimit(30)
+        }}
           options={[
             { label: `全部 ${counts.all}`, value: 'all' },
             { label: `进行中 ${counts.active}`, value: 'active' },
@@ -166,12 +170,18 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
         </Card>
       )}
 
-      {shown.map((t) => {
+      {shown.slice(0, limit).map((t) => {
         const percent = t.total > 0 ? Math.min(100, Math.round((t.done / t.total) * 1000) / 10) : 0
         const st = statusMeta[t.status]
         const meta = panMeta[t.pan]
         return (
-          <Card key={t.id} variant="outlined" className="gezi-soft-card" styles={{ body: { padding: 18 } }}>
+          <Card
+            key={t.id}
+            variant="outlined"
+            className="gezi-soft-card"
+            style={{ contentVisibility: 'auto', containIntrinsicSize: '180px' }}
+            styles={{ body: { padding: 18 } }}
+          >
             <div style={{ display: 'flex', gap: 14 }}>
               <div
                 className="gezi-pan-badge"
@@ -326,6 +336,14 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
           </Card>
         )
       })}
+
+      {shown.length > limit && (
+        <div style={{ textAlign: 'center' }}>
+          <Button onClick={() => setLimit((n) => n + 30)}>
+            显示更多（还有 {shown.length - limit} 条）
+          </Button>
+        </div>
+      )}
 
       <Modal
         open={!!playing}

@@ -42,6 +42,11 @@ impl From<rusqlite::Error> for AppError {
         AppError::Internal(format!("数据库错误: {e}"))
     }
 }
+impl From<zip::result::ZipError> for AppError {
+    fn from(e: zip::result::ZipError) -> Self {
+        AppError::Internal(format!("打包诊断文件失败: {e}"))
+    }
+}
 impl From<serde_json::Error> for AppError {
     fn from(e: serde_json::Error) -> Self {
         AppError::Internal(format!("JSON 处理失败: {e}"))

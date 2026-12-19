@@ -19,16 +19,16 @@ import {
   UnorderedListOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from './api'
 import type { Account, Settings, TaskView } from './types'
 import { useTheme } from './theme'
 import { panMeta } from './util'
-import Home from './pages/Home'
-import Tasks from './pages/Tasks'
-import History from './pages/History'
-import Accounts from './pages/Accounts'
-import SettingsPage from './pages/Settings'
+const Home = lazy(() => import('./pages/Home'))
+const Tasks = lazy(() => import('./pages/Tasks'))
+const History = lazy(() => import('./pages/History'))
+const Accounts = lazy(() => import('./pages/Accounts'))
+const SettingsPage = lazy(() => import('./pages/Settings'))
 
 const { Header, Sider, Content } = Layout
 const { useBreakpoint } = Grid
@@ -358,6 +358,7 @@ export default function App() {
 
         <Content style={{ padding: isMobile ? 16 : 26 }}>
           <div style={{ maxWidth: 1180, margin: '0 auto' }}>
+            <Suspense fallback={<div style={{ padding: 60, textAlign: 'center', opacity: 0.6 }}>加载中…</div>}>
             {!ready ? (
               <div style={{ padding: 60, textAlign: 'center', opacity: 0.6 }}>正在连接后端…</div>
             ) : page === 'home' ? (
@@ -382,6 +383,7 @@ export default function App() {
             ) : (
               <SettingsPage settings={settings} onSaved={onSettingsSaved} />
             )}
+            </Suspense>
           </div>
         </Content>
       </Layout>

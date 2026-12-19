@@ -104,6 +104,7 @@ export const api = {
       `/api/dirs?path=${encodeURIComponent(path)}`,
     ),
 
+  diagUrl: () => `${base}/api/diag`,
   meta: () =>
     request<{ version: string; app_name: string; fnos: boolean; max_conns: number }>('/api/meta'),
 }

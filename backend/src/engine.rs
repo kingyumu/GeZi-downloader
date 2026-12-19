@@ -110,6 +110,10 @@ pub struct TaskHandle {
     /// 从数据库恢复的任务：第一次开跑前必须先换链
     pub needs_refresh: AtomicBool,
     pub retry_rounds: AtomicU32,
+    /// 服务端 ETag（用于 If-Range，防止换链后拼错版本）
+    pub etag: RwLock<Option<String>>,
+    /// 已提前取到 moov（未下完也能播）
+    pub moov_ready: AtomicBool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -156,7 +160,7 @@ impl TaskHandle {
 
     fn can_play(&self) -> bool {
         let done = self.done.load(Ordering::Relaxed);
-        if done == 0 {
+        if done == 0 && !self.moov_ready.load(Ordering::Relaxed) {
             return false;
         }
         // 机械盘顺序写时不做边下边播（与桌面端一致：避免顺序写被打乱）
@@ -374,6 +378,8 @@ impl Engine {
             started: AtomicBool::new(false),
             needs_refresh: AtomicBool::new(false),
             retry_rounds: AtomicU32::new(0),
+            etag: RwLock::new(None),
+            moov_ready: AtomicBool::new(false),
         });
 
         self.tasks.insert(id, handle.clone());
@@ -504,6 +510,8 @@ impl Engine {
                 started: AtomicBool::new(false),
                 needs_refresh: AtomicBool::new(true),
                 retry_rounds: AtomicU32::new(0),
+                etag: RwLock::new(None),
+                moov_ready: AtomicBool::new(false),
             });
             self.tasks.insert(row.id, handle);
             count += 1;
@@ -565,7 +573,10 @@ impl Engine {
         // 2. 规划分片
         // 探测服务端是否真的支持 Range：不支持时只能单连接顺序下，
         // 否则每个分片都拿到整份文件（原桌面端也有这条降级路径）。
-        let range_ok = probe_range(&self.http, &link).await;
+        let (range_ok, etag) = probe_range(&self.http, &link).await;
+        if etag.is_some() {
+            *task.etag.write() = etag;
+        }
         // 顺序写也走多连接：每个分片先落自己的 part 文件，下完按顺序合并。
         // 这样机械盘拿到的是「大量顺序写 + 一次性合并」，而不是单连接龟速。
         let sequential_parts = task.storage == StorageMode::Sequential && range_ok;
@@ -627,6 +638,22 @@ impl Engine {
             Some(Arc::new(f))
         };
 
+        // 3.5 边下边播：先把 moov 取回来写进目标文件（非 faststart 的 MP4）
+        if !sequential_parts && range_ok {
+            if let Some(f) = file.clone() {
+                // 异步预取，别挡住分片下载（否则前几秒速度是 0）
+                let http = self.http.clone();
+                let link2 = link.clone();
+                let task2 = task.clone();
+                tokio::spawn(async move {
+                    if prefetch_moov(&http, &link2, &f, total).await {
+                        task2.moov_ready.store(true, Ordering::Relaxed);
+                        tracing::info!("任务 {} 已预取 moov，可边下边播", task2.id);
+                    }
+                });
+            }
+        }
+
         // 4. 分片并发下载
         let mut pending: Vec<(u64, u64)> = Vec::new();
         for i in 0..nchunks {
@@ -638,7 +665,30 @@ impl Engine {
             }
         }
 
-        let sem = Arc::new(tokio::sync::Semaphore::new(conns));
+        // 连接爬坡：先开 8 条，每 1.5 秒加一条，直到目标并发。
+        // 一次性开满容易被 CDN 判成异常，也更容易触发限流。
+        let start_conns = conns.min(8).max(1);
+        let sem = Arc::new(tokio::sync::Semaphore::new(start_conns));
+        let ramp_task = if conns > start_conns {
+            let sem2 = sem.clone();
+            let cancel = task.cancel.clone();
+            Some(tokio::spawn(async move {
+                let mut added = start_conns;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    }
+                    if added >= conns {
+                        break;
+                    }
+                    sem2.add_permits(1);
+                    added += 1;
+                }
+            }))
+        } else {
+            None
+        };
         let mut joins = Vec::new();
         let progress = Arc::new(ProgressCtx {
             parts: std::sync::Mutex::new(parts),
@@ -703,6 +753,9 @@ impl Engine {
             j.await??;
         }
         speed_task.abort();
+        if let Some(r) = ramp_task {
+            r.abort();
+        }
 
         if *task.status.read() == TaskStatus::Canceled {
             let _ = tokio::fs::remove_file(&task.temp_path).await;
@@ -799,6 +852,13 @@ impl Engine {
                 .header("Range", &range)
                 .header("Accept-Encoding", "identity")
                 .timeout(Duration::from_secs(60));
+            // 有 ETag 时带上 If-Range：服务端发现文件变了会回 200 整份，
+            // 我们据此失败而不是把两个版本拼在一起。
+            if offset > start {
+                if let Some(etag) = task.etag.read().as_deref() {
+                    req = req.header("If-Range", etag);
+                }
+            }
             for (k, v) in &link.headers {
                 req = req.header(k, v);
             }
@@ -1032,7 +1092,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// 服务端是否按 Range 返回 206
-async fn probe_range(http: &reqwest::Client, link: &DownloadLink) -> bool {
+async fn probe_range(http: &reqwest::Client, link: &DownloadLink) -> (bool, Option<String>) {
     let mut req = http
         .get(&link.url)
         .header("Range", "bytes=0-0")
@@ -1042,8 +1102,17 @@ async fn probe_range(http: &reqwest::Client, link: &DownloadLink) -> bool {
         req = req.header(k, v);
     }
     match req.send().await {
-        Ok(r) => r.status().as_u16() == 206,
-        Err(_) => true, // 探测失败不阻断下载，按支持 Range 处理
+        Ok(r) => {
+            let ok = r.status().as_u16() == 206;
+            let etag = r
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            (ok, etag)
+        }
+        // 探测失败不阻断下载，按支持 Range 处理
+        Err(_) => (true, None),
     }
 }
 
@@ -1213,5 +1282,140 @@ pub fn detect_storage_mode(dir: &Path) -> StorageMode {
         StorageMode::Sequential
     } else {
         StorageMode::Shared
+    }
+}
+
+/// 解析顶层盒子，找 moov 的 (offset, size)；返回 (是否 faststart, Option<(off,size)>)
+fn find_moov(buf: &[u8], base: u64) -> (bool, Option<(u64, u64)>) {
+    let mut i = 0usize;
+    let mut seen_mdat = false;
+    while i + 8 <= buf.len() {
+        let size32 = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as u64;
+        let typ = &buf[i + 4..i + 8];
+        let mut size = size32;
+        let mut header = 8usize;
+        if size32 == 1 {
+            if i + 16 > buf.len() {
+                break;
+            }
+            size = u64::from_be_bytes([
+                buf[i + 8], buf[i + 9], buf[i + 10], buf[i + 11],
+                buf[i + 12], buf[i + 13], buf[i + 14], buf[i + 15],
+            ]);
+            header = 16;
+        } else if size32 == 0 {
+            size = buf.len() as u64 - i as u64; // 到文件末尾
+        }
+        if size < header as u64 {
+            break;
+        }
+        if typ == b"moov" {
+            // moov 在 mdat 之前 = faststart，浏览器可以直接播
+            return (!seen_mdat, Some((base + i as u64, size)));
+        }
+        if typ == b"mdat" {
+            seen_mdat = true;
+        }
+        if size32 == 0 {
+            break;
+        }
+        i += size as usize;
+    }
+    (false, None)
+}
+
+/// 取一段字节（Range）
+async fn fetch_range(
+    http: &reqwest::Client,
+    link: &DownloadLink,
+    start: u64,
+    end: u64,
+) -> Option<Vec<u8>> {
+    let mut req = http
+        .get(&link.url)
+        .header("Range", format!("bytes={}-{}", start, end))
+        .header("Accept-Encoding", "identity")
+        .timeout(Duration::from_secs(30));
+    for (k, v) in &link.headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.ok()?;
+    if !(resp.status().is_success()) {
+        return None;
+    }
+    resp.bytes().await.ok().map(|b| b.to_vec())
+}
+
+/// 预取 moov：先看头部是否 faststart；否则从尾部找，再单独拉 moov 写进文件
+async fn prefetch_moov(
+    http: &reqwest::Client,
+    link: &DownloadLink,
+    file: &std::fs::File,
+    total: u64,
+) -> bool {
+    use std::os::unix::fs::FileExt;
+    let name_lower = link.name.to_lowercase();
+    if !(name_lower.ends_with(".mp4") || name_lower.ends_with(".m4v") || name_lower.ends_with(".mov")) {
+        return false;
+    }
+    if total < 64 * 1024 {
+        return false;
+    }
+    let head_len = (512 * 1024).min(total) as u64;
+    if let Some(head) = fetch_range(http, link, 0, head_len - 1).await {
+        let (faststart, moov) = find_moov(&head, 0);
+        if faststart {
+            return true;
+        }
+        if let Some((off, size)) = moov {
+            if let Some(data) = fetch_range(http, link, off, off + size - 1).await {
+                return file.write_at(&data, off).is_ok();
+            }
+            return false;
+        }
+    }
+    // 尾部找 moov
+    let tail_len = (512 * 1024).min(total) as u64;
+    let tail_start = total - tail_len;
+    if let Some(tail) = fetch_range(http, link, tail_start, total - 1).await {
+        let (_, moov) = find_moov(&tail, tail_start);
+        if let Some((off, size)) = moov {
+            if let Some(data) = fetch_range(http, link, off, off + size - 1).await {
+                return file.write_at(&data, off).is_ok();
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod moov_tests {
+    use super::find_moov;
+
+    fn box_(typ: &[u8; 4], payload: usize) -> Vec<u8> {
+        let size = (8 + payload) as u32;
+        let mut v = size.to_be_bytes().to_vec();
+        v.extend_from_slice(typ);
+        v.extend(std::iter::repeat(0u8).take(payload));
+        v
+    }
+
+    #[test]
+    fn detects_faststart_moov() {
+        let mut buf = box_(b"ftyp", 16);
+        buf.extend(box_(b"moov", 8));
+        let (fast, found) = find_moov(&buf, 0);
+        assert!(fast);
+        assert_eq!(found.unwrap().0, 24);
+    }
+
+    #[test]
+    fn finds_trailing_moov_by_base_offset() {
+        let mut buf = box_(b"mdat", 40);
+        let mdat_len = buf.len() as u64;
+        buf.extend(box_(b"moov", 8));
+        let (fast, found) = find_moov(&buf, 1_000_000);
+        assert!(!fast);
+        assert_eq!(found.unwrap(), (1_000_000 + mdat_len, 16));
     }
 }

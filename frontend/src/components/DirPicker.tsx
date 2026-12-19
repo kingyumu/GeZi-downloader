@@ -1,7 +1,8 @@
 import { FolderOutlined, HomeOutlined, ArrowUpOutlined } from '@ant-design/icons'
-import { Button, Empty, Input, List, Modal, Space, Spin, Tag, Typography } from 'antd'
+import { App as AntApp, Button, Empty, Input, List, Modal, Space, Spin, Tag, Typography } from 'antd'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
+import { pickNasDirectory } from '../fnos'
 import type { DirEntry } from '../types'
 
 interface Props {
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export default function DirPicker({ open, value, onClose, onOk }: Props) {
+  const { message } = AntApp.useApp()
   const [path, setPath] = useState('')
   const [data, setData] = useState<{ path: string; parent: string; entries: DirEntry[]; default: string } | null>(null)
   const [loading, setLoading] = useState(false)
@@ -68,6 +70,19 @@ export default function DirPicker({ open, value, onClose, onOk }: Props) {
             onClick={() => data?.default && load(data.default)}
           >
             应用默认
+          </Button>
+          <Button
+            size="small"
+            onClick={async () => {
+              try {
+                const p = await pickNasDirectory()
+                if (p) onOk(p)
+              } catch (e) {
+                message.warning((e as Error).message)
+              }
+            }}
+          >
+            飞牛选择器
           </Button>
           <Button
             size="small"

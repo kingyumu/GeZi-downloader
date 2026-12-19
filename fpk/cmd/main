@@ -1,7 +1,7 @@
 #!/bin/bash
 # 鸽子下载 for fnOS —— 服务启停脚本
 
-LOG_FILE="${TRIM_PKGVAR}/app.log"
+LOG_FILE="${TRIM_PKGVAR}/app-$(date +%Y%m%d).log"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
 
 APP_BIN="${TRIM_APPDEST}/server/gezi-backend"
@@ -97,6 +97,15 @@ stop)
   ;;
 status)
   if status; then
+    # 有 curl 时再探一次网关健康检查；没有就只认进程
+    if command -v curl >/dev/null 2>&1 && [ -S "$SOCKET_PATH" ]; then
+      code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$SOCKET_PATH" \
+        "http://localhost${GATEWAY_PREFIX}/api/healthz" 2>/dev/null || echo 000)
+      if [ "$code" = "200" ]; then
+        exit 0
+      fi
+      exit 4
+    fi
     exit 0
   fi
   exit 3

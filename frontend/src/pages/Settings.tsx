@@ -269,6 +269,9 @@ export default function SettingsPage({ settings, onSaved }: Props) {
           >
             查看源码
           </Button>
+          <Button size="small" icon={<InfoCircleOutlined />} href={api.diagUrl()} target="_blank">
+            导出诊断包
+          </Button>
           <Button
             size="small"
             href="https://www.gnu.org/licenses/agpl-3.0.html"
