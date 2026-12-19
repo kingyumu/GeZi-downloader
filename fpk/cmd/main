@@ -1,0 +1,103 @@
+#!/bin/bash
+# 鸽子下载 for fnOS —— 服务启停脚本
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+
+APP_BIN="${TRIM_APPDEST}/server/gezi-backend"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+GATEWAY_PREFIX="/app/si-diyu-gezi"
+STATIC_DIR="${TRIM_APPDEST}/www"
+DATA_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
+if [ -z "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+  DATA_DIR="${TRIM_PKGVAR}/data"
+fi
+mkdir -p "$DATA_DIR"
+
+log_msg() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+check_process() {
+  kill -0 "$1" 2>/dev/null
+}
+
+status() {
+  if [ -f "${PID_FILE}" ]; then
+    pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+    if [ -n "$pid" ] && check_process "$pid"; then
+      return 0
+    fi
+    rm -f "${PID_FILE}"
+  fi
+  return 1
+}
+
+start_process() {
+  if status; then
+    return 0
+  fi
+
+  if [ ! -x "$APP_BIN" ]; then
+    echo "缺少可执行文件: $APP_BIN" > "$TRIM_TEMP_LOGFILE"
+    return 1
+  fi
+
+  log_msg "Starting gezi-backend ..."
+  rm -f "$SOCKET_PATH"
+  cd "${TRIM_APPDEST}" || return 1
+  SOCKET_PATH="$SOCKET_PATH" \
+  GATEWAY_PREFIX="$GATEWAY_PREFIX" \
+  STATIC_DIR="$STATIC_DIR" \
+  DATA_DIR="$DATA_DIR" \
+  TRIM_APPNAME="${TRIM_APPNAME:-si.diyu.gezi}" \
+  TRIM_API_TOKEN="${TRIM_API_TOKEN:-}" \
+    "$APP_BIN" >> "${LOG_FILE}" 2>&1 &
+  echo "$!" > "${PID_FILE}"
+  return 0
+}
+
+stop_process() {
+  log_msg "Stopping gezi-backend ..."
+  if [ ! -f "${PID_FILE}" ]; then
+    rm -f "$SOCKET_PATH"
+    return 0
+  fi
+
+  pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+  if [ -z "$pid" ] || ! check_process "$pid"; then
+    rm -f "${PID_FILE}" "$SOCKET_PATH"
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>> "${LOG_FILE}" || true
+  count=0
+  while check_process "$pid" && [ $count -lt 10 ]; do
+    sleep 1
+    count=$((count + 1))
+  done
+  if check_process "$pid"; then
+    kill -KILL "$pid" 2>> "${LOG_FILE}" || true
+  fi
+  rm -f "${PID_FILE}" "$SOCKET_PATH"
+  return 0
+}
+
+case $1 in
+start)
+  start_process
+  ;;
+stop)
+  stop_process
+  ;;
+status)
+  if status; then
+    exit 0
+  fi
+  exit 3
+  ;;
+*)
+  echo "Unknown command: $1" > "$TRIM_TEMP_LOGFILE"
+  exit 1
+  ;;
+esac

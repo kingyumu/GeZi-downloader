@@ -1,0 +1,138 @@
+:root {
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  background: #f5f6fa;
+}
+
+::selection {
+  background: rgba(91, 91, 214, 0.22);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 160, 0.32);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 140, 160, 0.55);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gezi-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 18px;
+  padding: 30px 30px 24px;
+  background:
+    radial-gradient(900px 260px at 8% -40%, rgba(120, 120, 255, 0.55), transparent 60%),
+    radial-gradient(700px 240px at 96% -30%, rgba(255, 154, 139, 0.35), transparent 60%),
+    linear-gradient(135deg, #5b5bd6 0%, #6d5bff 48%, #8b5cf6 100%);
+  color: #fff;
+  box-shadow: 0 18px 40px -22px rgba(75, 70, 200, 0.75);
+}
+.gezi-hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.16) 1px, transparent 1px);
+  background-size: 18px 18px;
+  opacity: 0.35;
+  pointer-events: none;
+}
+.gezi-hero > * {
+  position: relative;
+  z-index: 1;
+}
+
+.gezi-hero .ant-input-affix-wrapper,
+.gezi-hero .ant-input {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: transparent;
+  color: #1f2329;
+}
+.gezi-hero .ant-input::placeholder {
+  color: #8a8f99;
+}
+.gezi-hero .ant-input-prefix,
+.gezi-hero .ant-input-clear-icon {
+  color: #8a8f99;
+}
+.gezi-hero .ant-input-affix-wrapper:hover,
+.gezi-hero .ant-input-affix-wrapper-focused {
+  background: #fff;
+}
+
+.gezi-soft-card {
+  border-radius: 14px;
+  transition:
+    transform 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.gezi-soft-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 14px 30px -18px rgba(24, 24, 60, 0.45);
+}
+
+.gezi-pan-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.5px;
+  flex: none;
+}
+
+.gezi-file-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.gezi-file-name .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gezi-nav-footer {
+  padding: 14px 18px;
+  font-size: 12px;
+  opacity: 0.55;
+}
+
+@media (max-width: 768px) {
+  .gezi-hero {
+    padding: 22px 18px 18px;
+    border-radius: 14px;
+  }
+}

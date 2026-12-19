@@ -1,0 +1,48 @@
+#!/bin/bash
+### 鸽子下载：卸载前停止服务
+
+LOG_FILE="${TRIM_PKGVAR}/uninstall.log"
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+
+log_msg "Uninstall initiated. wizard_keep_data=${wizard_keep_data}"
+
+if [ -x "${TRIM_APPDEST}/../cmd/main" ]; then
+  "${TRIM_APPDEST}/../cmd/main" stop 2>>"$LOG_FILE" || true
+elif [ -f "${TRIM_PKGVAR}/app.pid" ]; then
+  pid="$(head -n 1 "${TRIM_PKGVAR}/app.pid" | tr -d '[:space:]')"
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2>>"$LOG_FILE" || true
+    sleep 1
+    kill -KILL "$pid" 2>>"$LOG_FILE" || true
+  fi
+  rm -f "${TRIM_PKGVAR}/app.pid" "${TRIM_APPDEST}/app.sock"
+fi
+
+if [ "${wizard_keep_data}" != "true" ]; then
+  log_msg "Deleting all gezi data ..."
+  if [ -n "${TRIM_DATA_SHARE_PATHS}" ]; then
+    IFS=':' read -ra SHARE_PATHS <<< "${TRIM_DATA_SHARE_PATHS}"
+    for p in "${SHARE_PATHS[@]}"; do
+      if [ -n "$p" ] && [ -d "$p" ]; then
+        log_msg "  rm -rf $p"
+        rm -rf "$p"
+      fi
+    done
+  fi
+  if [ -d "/var/apps/si.diyu.gezi/shares" ]; then
+    rm -rf /var/apps/si.diyu.gezi/shares/*
+  fi
+  for dir in "${TRIM_PKGVAR}" "${TRIM_PKGETC}" "${TRIM_PKGHOME}" "${TRIM_PKGTMP}"; do
+    if [ -n "$dir" ] && [ -d "$dir" ]; then
+      log_msg "  rm -rf $dir"
+      rm -rf "$dir"
+    fi
+  done
+  rm -rf /vol1/@appshare/si.diyu.gezi /vol2/@appshare/si.diyu.gezi /vol3/@appshare/si.diyu.gezi
+  [ -n "${TRIM_APPDEST_VOL}" ] && rm -rf "${TRIM_APPDEST_VOL}/@appshare/si.diyu.gezi"
+  log_msg "All data deleted."
+else
+  log_msg "Keeping data per user choice."
+fi
+
+exit 0

@@ -1,247 +1,194 @@
-# 鸽子下载（GeZi）
+# 鸽子下载 · GeZi for fnOS
 
-> 一个 Windows 桌面端的**四网盘下载器** —— 夸克 / UC / 阿里云盘 / 迅雷云盘，
-> 分享链接解析、免转存直链、高并发多连接下载、边下边播、多账号管理、深色模式。
-> 基于 **.NET Framework 4.8 + WPF** 开发，第三方库固化随仓库分发（仅内嵌登录需还原 1 个 NuGet 包）。
+> 跑在飞牛 NAS 上的四网盘分享链接下载器 —— 夸克 / UC / 阿里云盘。
+> 粘贴分享链接，免转存拿直链，多连接分片下载，断点续传，文件直接落到 NAS。
 >
-> 当前版本 **v2.4.5** —— 界面按现代简约风整体重做，账号体系改用网盘真实 ID 识别。
-> 本版改了什么见 [RELEASE-2.4.5.md](RELEASE-2.4.5.md)。
+> 这是 [GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Windows 桌面版）的
+> **Rust + React 重写版**，形态从桌面程序改为飞牛 fnOS 微应用（fpk）。
 
-<p align="center">
-  <img src="src/GeZi/Resources/app-logo.png" width="120" alt="鸽子下载">
-</p>
-<p align="center">
-  <img src="https://img.shields.io/github/repo-size/huaotem-bot/GeZi-downloader?style=social" alt="Repo Size">
-  <img src="https://visitor-badge.laobi.icu/badge?page_id=huaotem-bot.GeZi-downloader&radius=12" alt="Visitors">
-  <img src="https://img.shields.io/github/license/huaotem-bot/GeZi-downloader?style=social" alt="License">
-  <img src="https://img.shields.io/github/stars/huaotem-bot/GeZi-downloader?style=social" alt="Stars">
-</p>
+应用标识：`si.diyu.gezi`　网关路径：`/app/si-diyu-gezi`
 
 ---
 
-## ✨ 功能特性
+## 📸 界面
 
-### 下载
-- **统一共写落盘**：所有连接写同一个文件，自动适配固态盘与机械盘（机械盘走大批量写合并，磁头友好）
-- **高并发多连接**：单文件最高 4096 条连接，按文件大小自动计算合适的并发
-- **每网盘独立连接预算**：夸克 512 / UC 256 / 阿里云盘 64 / 迅雷云盘 16，按各家服务端实测拐点取默认值
-- **三档性能模式**：标准 / 输出 / 超载，一键切换单文件并发上限（512 / 1024 / 3000）
-- **断点续传**：中途暂停、软件重启、直链失效，都能接着下，不会从头重下（免转存任务同样支持）
-- **限速自适应**：被服务端限流时自动退避，空闲后自动恢复
-- **取消即清理**：取消任务会立刻删除本地残留（想保留进度请用「暂停」）
-- **机械盘保护**：下载目录在机械盘上时自动压低并发、改走大批量合并写入，机械盘上不提供边下边播（会说明原因，不是点了没反应）
-- **下载前空间检查**：目标盘放不下时先提示，不会下到一半才发现写不进
-- **失败自动重试**：连接类失败 3 分钟后自动再来一轮，最多 2 轮，不用一直守着点重试
+| 解析下载 | 文件选择 |
+| --- | --- |
+| ![解析下载](docs/screenshots/01-home-light.png) | ![文件选择](docs/screenshots/11-home-selected.png) |
 
-### 解析与登录
-- **分享链接解析**：支持四网盘分享链接（含带口令的链接），按域名自动判断网盘
-- **免转存直链**：文件右键可选「免转存下载」，不占用网盘空间
-- **二维码识别**：分享页只给二维码图片时，可截图识别（Ctrl+V / 选文件 / 拖拽）
-- **扫码登录**：内置 OpenSSL 通道完成扫码登录与账号信息获取
-- **多账号**：可保存多个账号，一键切换；账号档案按网盘隔离，列表里显示账号头像与昵称
-- **账号身份按真实 ID 识别**：以网盘自己的账号 ID 为准（不是昵称，也不是设备号）——同名不同号不会串，同一账号也不会重复建档
-- **登录态四家并发校验**：启动与切换网盘时四家同时校验，不再依次等待
-- **「需续期」状态**：阿里云盘 / 迅雷云盘授权到期时，「当前状态」显示「需续期」并在「切换」旁给出「续期」按钮，续期成功自动恢复为已登录
-- **扫码登录不依赖 Python**：走内置 OpenSSL 通道，失败时按真实原因提示
+| 下载任务 | 网盘账号 |
+| --- | --- |
+| ![下载任务](docs/screenshots/12-tasks-populated.png) | ![网盘账号](docs/screenshots/03-accounts-light.png) |
 
-### 多网盘
-统一在 `IPanProvider` 之下，新增网盘不影响下载引擎：
+| 设置 | 深色模式 |
+| --- | --- |
+| ![设置](docs/screenshots/04-settings-light.png) | ![深色模式](docs/screenshots/06-home-dark.png) |
 
-| 网盘 | 免转存 | 状态 |
-|---|---|---|
-| 夸克网盘 | ✅ | 已上线 |
-| UC 网盘 | ✅ | 已上线 |
-| 阿里云盘 | ❌ | 已上线 |
-| 迅雷云盘 | ❌ | 已上线 |
+---
 
-**怎么用**：设置页「网盘线程设置」可分别调四家并发；主界面粘分享链接 → 解析。
-程序按域名自动判断网盘。
+## ✨ 功能
 
-> 详见 [docs/MULTI-PAN.md](docs/MULTI-PAN.md) —— 含**实测数据**（UC 的 CSRF 机制、
-> 阿里协议验证、三域名 TLS 可达性）以及如何用你自己的账号一键验证。
-
-### 体验
-- **边下边播**：未下完也能用 VLC 播放已下载部分
+- **三种网盘**：夸克 / UC / 阿里云盘（迅雷暂不支持，见「已知限制」）
+- **分享解析**：粘贴链接或整段分享文案，自动识别网盘、提取码、子目录
+- **免转存直链**：不占自己网盘空间，直接取下载地址
+- **多连接分片**：单文件多分片并发，按偏移定位写入，不重排 buffer
+- **断点续传**：暂停 / 继续 / 直链过期自动换链后继续；分片完成区间落盘
+- **机械盘保护**：顺序写模式（单连接顺序落盘），可切换共写模式给固态盘
+- **边下边播**：未下完也能用浏览器 `<video>` 播放已下载部分（HTTP Range）
+- **多账号**：同一网盘可存多个账号，凭证 AES-256-GCM 加密落库，不回传浏览器
+- **下载历史 / 直链导出**：纯直链、curl、aria2c 三种格式
 - **深色模式**：亮色 / 深色 / 跟随系统
-- **托盘常驻 + 悬浮小窗**：关掉主窗口也继续下载
-- **导出直链**：纯直链 / curl / aria2c 三种格式
-- **拖拽添加**：支持拖拽链接、文件到窗口
-- **小贴士**：侧栏底部常驻卡片，12 秒自动轮换一条使用提示，右侧箭头可手动看下一条
-- **灵动岛提示**：解析、入队、登录等结果在窗口顶部以岛状提示反馈，不打断当前操作
-- **统一的弹窗样式**：续传、获取直链、下载历史、账号列表、网盘连接数、识别二维码等窗口按同一套样式重做（整窗一色、按钮分主次、危险操作靠右）
-- **连接数横向滚轮**：中心高亮、两侧透视、松手吸附，支持键盘与点选，带轻微选择音
+- **飞牛集成**：统一网关、微应用入口、多用户隔离、卸载可选保留数据
 
 ---
 
-## 🖥 系统要求
+## 🧱 架构
 
-| 项 | 要求 |
-|---|---|
-| 操作系统 | **Windows 10 1903+ / Windows 11**（推荐）<br>Windows 8.1 / Windows 7 SP1 理论可用，需自行安装 .NET Framework 4.8 |
-| 运行时 | **.NET Framework 4.8**（Win10 1903 起系统内置） |
-| 播放器（可选） | **VLC** —— 仅边下边播功能需要 |
-| 架构 | x64 |
+```
+浏览器（飞牛桌面微应用，React 19 + Ant Design 6）
+        │  /app/si-diyu-gezi/*
+┌───────▼─────────────────────────────────────┐
+│ 飞牛统一网关（注入 x-trim-userid 等身份头）    │
+└───────┬─────────────────────────────────────┘
+        │ unix socket: $TRIM_APPDEST/app.sock
+┌───────▼─────────────────────────────────────┐
+│ gezi-backend（Rust / axum）                  │
+│ ├ routes      REST + 静态资源                 │
+│ ├ providers   quarkuc / aliyun               │
+│ ├ engine      分片调度 · 定位写 · 续传 · 限速   │
+│ ├ store       SQLite（账号 / 历史 / 设置）     │
+│ └ crypto      AES-256-GCM                    │
+└───────┬──────────────────────┬──────────────┘
+        │                      │
+   网盘 CDN 直链          NAS 磁盘（@appshare/si.diyu.gezi）
+```
 
-> ⚠️ **本软件仅支持 Windows**，不支持 Linux / macOS。
-> （UI 基于 WPF、运行时为 .NET Framework，两者均为 Windows 独占。）
+设计要点：
+
+- **只监听 unix socket**，身份来自网关注入的 `x-trim-*` 头；开发期才监听 `127.0.0.1:8788`
+- **按 uid 隔离**：`users/<uid>/{downloads,…}`，家庭多成员互不可见
+- **凭证不出后端**：接口只返回昵称 / 头像，Cookie / refresh_token 加密后存库
+- **取链与下载共用一套身份头**（UA / Referer / Origin / Sec-Fetch-*），避免「取链是客户端、下载是浏览器」的破绽
 
 ---
 
-## 🚀 使用
+## 📁 目录结构
 
-### 方式一：下载发行版（推荐）
+```
+.
+├── backend/            # Rust 后端（axum + tokio + rusqlite）
+│   ├── src/
+│   │   ├── providers/  # 夸克/UC（同协议）、阿里云盘
+│   │   ├── engine.rs   # 下载引擎
+│   │   ├── routes.rs   # HTTP 接口
+│   │   └── main.rs     # 启动、网关与 socket
+│   └── tests/          # 引擎集成测试（本地 mock HTTP）
+├── frontend/           # React 19 + Ant Design 6 + Vite
+├── fpk/                # 飞牛 FPK 包模板（manifest / cmd / config / wizard）
+├── scripts/build-fpk.sh# 双架构交叉编译 + fnpack 打包
+├── dist-fpk/           # 打包输出（不入库）
+└── legacy/             # 原 Windows 桌面版（C# / WPF，仅作参考与对照）
+```
 
-1. 从 [Releases](https://github.com/huaotem-bot/GeZi-downloader/releases) 下载 `GeZi-v2.4.5-win-x64.zip` 并解压到任意目录
-2. 双击 `GeZi-download.exe` 即可运行
-3. 若系统缺少 .NET Framework 4.8，Windows 会弹窗提示，按引导安装即可
+---
 
-> 无需安装 Python —— 扫码登录所需的 OpenSSL 已内置于 `lib/OpenSSL/` 目录。
-> 下载完成后可以对照包内 `SHA256SUMS.txt` 校验文件完整性。
+## 🚀 本地开发
 
-### 方式二：从源码构建
+环境：Rust（edition 2024）、Node 18+。
 
 ```bash
-# 1. 克隆仓库
-git clone <仓库地址>
-cd GeZi
+# 后端（默认 127.0.0.1:8788）
+cd backend && cargo run
 
-# 2. 构建（Release）
-dotnet build GeZi.slnx -c Release
-
-# 3. 运行
-src/GeZi/bin/Release/net48/GeZi-download.exe
+# 前端（代理到 8788）
+cd frontend && npm install && npm run dev
 ```
 
-**依赖说明** —— 除一个包外，其余第三方库均以固化 DLL 形式随仓库分发：
+打开 `http://127.0.0.1:5173`。
 
-| 依赖 | 形式 | 说明 |
-|---|---|---|
-| ZXing.Net / OpenSSL | 固化 DLL（`lib/`） | 无需还原 |
-| **Microsoft.Web.WebView2** | **NuGet 包** | 多网盘内嵌登录用，`dotnet build` 会自动还原（需联网一次） |
-
-> 自 2.4.0 起不再是「零 NuGet」：引入 WebView2 是为了在程序内打开网盘官方登录页、
-> 自动获取 Cookie（UC/阿里/迅雷没有可用的扫码登录接口）。
-> 代价是构建时需要能还原这一个包；**运行时**不打包 WebView2 Runtime，
-> 机器上缺失时内嵌登录会自动降级为手动粘贴，程序照常可用。
-
-### 方式三：开发、测试与打包
+### 测试
 
 ```bash
-# 1. 全量重建（要求 0 警告 / 0 错误）
-dotnet build GeZi.slnx -c Release -t:Rebuild
-
-# 2. 跑自测（零额外依赖的控制台断言，退出码 0 = 全过）
-dotnet run --project tests/GeZi.SelfTest/GeZi.SelfTest.csproj -c Release
-
-# 3. 打包发布产物（含 LICENSE / SHA256SUMS.txt / sbom.json）
-python tools/package_release.py --from-build --out artifacts
+cd backend
+cargo test
 ```
 
-- `tests/GeZi.SelfTest`：覆盖连接预算分配、路径预检、慢连接看门狗、DPAPI 加解密、残留清理、诊断包。
-- `.github/workflows/build.yml`：CI 门禁 = 0 警告 0 错误 + 自测全过 + 可打包。
-- 详细说明见 [docs/TESTING.md](docs/TESTING.md) 与 [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md)。
+覆盖：分享链接解析（5 项）、下载引擎集成（3 项：3.5MB 分片并发字节一致 / 顺序写 / 坏链接优雅失败）。
 
 ---
 
-## 🧱 项目结构
+## 📦 打包 fpk
 
+```bash
+# 默认从 /vol1/1000/资源/fnos-signing 读取 *.key / *.crt
+bash scripts/build-fpk.sh
+
+# 只打一个架构 / 指定输出目录
+TARGETS=x86 FPK_OUT_DIR=./dist-fpk bash scripts/build-fpk.sh
+
+# 本地调试不签名
+FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 ```
-GeZi/
-├── src/
-│   ├── GeZi/                     # 主程序（WPF 界面层）
-│   │   ├── MainWindow.xaml(.cs)  # 主窗口
-│   │   ├── Resources/            # 主题色、样式、图标
-│   │   │   ├── Colors.Light.xaml # 亮色配色（36 个键）
-│   │   │   ├── Colors.Dark.xaml  # 深色配色（与亮色键一一对应）
-│   │   │   └── ...
-│   │   └── ...
-│   ├── GeZi.Application/         # 应用服务层
-│   ├── GeZi.DownloadEngine/      # 下载引擎（调度、并发、落盘、续传）
-│   ├── GeZi.Providers/           # 四网盘 Provider
-│   └── GeZi.Core/                # 核心逻辑（无 UI 依赖，可单独复用）
-│       ├── Api/                  # 四网盘 API 客户端
-│       ├── Support/              # 连接预算、慢连接看门狗、二维码等工具
-│       ├── lib/ZXing/            # 固化的 ZXing DLL（二维码解码）
-│       └── lib/OpenSSL/          # 固化的 OpenSSL 3.5.7（扫码登录通道）
-├── tests/GeZi.SelfTest/          # 零 NuGet 自测宿主（控制台断言 + 退出码）
-├── tools/package_release.py      # 发布打包：白名单 + LICENSE + 校验和 + SBOM
-├── docs/                         # 测试说明 / 发布清单 / 多网盘实测
-├── .github/workflows/build.yml   # CI 门禁（构建 + 自测 + 打包）
-├── LICENSE                       # AGPL-3.0
-├── THIRD-PARTY-NOTICES.md        # 第三方组件声明
-└── RELEASE-2.4.5.md              # 本版发布说明
-```
+
+产物：
+
+- `si.diyu.gezi-x86-<version>.fpk`
+- `si.diyu.gezi-arm-<version>.fpk`
+
+脚本做的事：`npm run build`（带 `FNOS_BASE=/app/si-diyu-gezi/`）→ musl 交叉编译
+`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` → 组装 fpk → `fnpack build --key --cert`。
 
 ---
 
-## 📜 许可证
+## 🔧 使用
 
-本项目以 **GNU Affero General Public License v3.0** 发布，详见 [LICENSE](LICENSE)。
+1. 安装对应架构的 `.fpk`，从飞牛桌面打开「鸽子下载」
+2. 到「网盘账号」导入凭证：
+   - **夸克 / UC**：浏览器登录网页版 → F12 → Cookies → 复制 `__puus`（或整行 Cookie）
+   - **阿里云盘**：导入 `refresh_token`（程序自动轮换并回写）
+3. 回「解析下载」粘贴分享链接 → 选择文件 → 选择目录 → 开始下载
+4. 「下载任务」里可暂停 / 继续 / 播放 / 导出直链
 
-```
-Copyright (C) 2026  Yi Yuan
+数据位置：`/vol*/@appshare/si.diyu.gezi/users/<uid>/`；卸载时可选保留或彻底删除。
 
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+---
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU Affero General Public License for more details.
-```
+## ✅ 已验证 / ⚠️ 未验证
 
-这意味着：你可以自由使用、修改、分发本软件，
-但**任何分发（含修改版）都必须同样以 AGPL-3.0 开源**，并提供完整源代码。
-
-> ⚠️ AGPL-3.0 比 GPL-3.0 多一条：**如果你把修改版部署成网络服务供他人使用，
-> 也必须向这些使用者提供完整源代码**（第 13 条）。桌面软件通常不触发这条，
-> 但自建在线解析服务会触发。
-
-### 为什么是 AGPL-3.0
-
-GeZi 的多网盘协议实现参考了同样以 AGPL-3.0 发布的开源项目
-（[LinkSwift](https://github.com/hmjz100/LinkSwift)、
-[YunX](https://github.com/CYQawa/YunX)、
-[wenxi](https://github.com/z7786/wenxi)）。
-AGPL-3.0 与 GPL-3.0 是**单向兼容**的：GPL 代码可以并入 AGPL 工程，反之不行。
-把许可证统一切到 AGPL-3.0，才能合法地复用这些项目的实现经验。
-
-### 第三方组件
-
-本项目使用了以下第三方开源组件，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)：
-
-| 组件 | 许可证 |
+| 项 | 状态 |
 |---|---|
-| ZXing.Net | Apache-2.0 |
-| OpenSSL | Apache-2.0 |
+| 夸克 / UC 接口连通（TLS、鉴权失败回包） | ✅ 实测：无效 Cookie 返回 401，业务接口可达 |
+| 无效凭证被拒绝（夸克 / UC / 阿里） | ✅ 实测 |
+| 分享链接解析（四类文案、提取码、伪装域名） | ✅ 单元测试 |
+| 分片下载 / 顺序写 / 失败兜底 | ✅ 集成测试（本地 mock HTTP，3.5MB 字节一致） |
+| 暂停后停止写入、继续后完成且字节一致 | ✅ 集成测试（慢速 mock 服务器） |
+| 界面布局（无横向溢出 / 主题切换 / 导航 / 源码入口 / 移动端） | ✅ Playwright 21 项断言全过 |
+| 前端构建、API 联通、静态托管 | ✅ 实测（本地起服务 curl 验证） |
+| fpk 打包（x86 / arm） | ✅ 已用 fnpack 出包 |
+| 真实账号的分享解析与下载 | ⚠️ **未验证**（开发环境没有可用账号） |
+| 阿里云盘免转存取直链 | ⚠️ 未用真实账号验证；上游记录该端点不稳定（可能 410），失败会给出明确提示 |
+| 飞牛实机安装与网关访问 | ⚠️ 未在真机安装验证（未见安装环境） |
+| 边下边播 | ⚠️ 逻辑已实现（Range 接口），未用真实视频端到端验证 |
 
 ---
 
-## ⚠️ 免责声明
+## ⚠️ 已知限制
 
-1. 本项目**仅供学习与技术研究**使用。
-2. 本项目通过调用**网盘的非公开接口**实现功能，可能随服务端变更而失效。
-3. 请勿将本软件用于**商业用途**，或用于**侵犯他人版权 / 违反服务条款**的行为。
-4. 使用者应自行承担因使用本软件产生的一切后果，作者不承担任何责任。
-5. 下载的内容版权归原权利人所有，请遵守相关法律法规。
-
----
-
-## 🙏 致谢
-感谢 [ZXing.Net](https://github.com/micjahn/ZXing.Net/) 提供的二维码解码能力，
-以及 [Python](https://www.python.org/) 社区。
-
-开发过程中参考了若干开源下载器的公开文档与设计思路（未复制其源代码），
-在此一并致谢，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 第 5 节。
+- **迅雷云盘不支持**：其 captcha 签名依赖浏览器网页环境，服务端无法可靠复现。
+- **阿里云盘**：只走免转存直链；上游的「先转存再取直链」稳定路径未移植。若分享方禁止免转存会报错。
+- **重启后任务列表不保留**：正在下载的分片区间会落盘，但服务重启后任务记录不恢复（需要重新解析创建）。暂停/继续在进程内有效。
+- **无 WebView2 内嵌登录**：服务端形态没有内嵌浏览器，改为手动导入 Cookie / refresh_token（带图文引导）。
+- **自定义下载目录**：应用以独立包用户运行，只能写有权限的目录；拿不准就用「应用默认」。
 
 ---
 
-## ☕ 赞赏支持
+## 📜 许可证与免责
 
-如果这个项目对你有帮助，欢迎请作者喝杯咖啡 ☕
+本项目以 **GNU Affero General Public License v3.0** 发布（见 [LICENSE](LICENSE)），
+源自 [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Copyright (C) 2026 Yi Yuan，AGPL-3.0）。
 
-<p align="center">
-  <img src="GeZi.png" width="260" alt="赞赏码">
-</p>
+- 按 AGPL-3.0 第 13 条，**通过网络使用本应用的用户有权获得对应源码**：源码地址
+  <https://github.com/kingyumu/GeZi-downloader>，应用内「设置 → 关于」也给出了入口。
+- 本项目为**非官方第三方客户端**，与各网盘服务商及飞牛官方均无隶属关系。
+- 请仅用于下载你有权访问的内容；因使用本工具产生的任何后果由使用者自行承担。
+- 网盘接口可能随时变更；风控、限流、封号风险由使用者自行评估。

@@ -1,0 +1,21 @@
+[
+  {
+    "stepTitle": "卸载确认",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_keep_data",
+        "label": "是否保留鸽子下载的数据？",
+        "initValue": "true",
+        "options": [
+          { "label": "保留数据（推荐）", "value": "true" },
+          { "label": "彻底删除所有数据", "value": "false" }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "保留数据可保留账号凭证、设置与下载历史；彻底删除将无法恢复。已下载的文件若在共享目录内，请自行确认。"
+      }
+    ]
+  }
+]

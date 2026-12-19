@@ -1,0 +1,916 @@
+// GeZi for fnOS —— HTTP 路由
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::error::{AppError, AppResult};
+use crate::pan::{Credential, FileEntry, PanKind, ShareRef, parse_share_input};
+use crate::providers::PanClient;
+use crate::state::{AppState, CachedShare, User};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
+
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/meta", get(meta))
+        .route("/bootstrap", get(bootstrap))
+        // 账号
+        .route("/accounts", get(list_accounts).post(add_account))
+        .route("/accounts/{id}", delete(delete_account))
+        .route("/accounts/{id}/check", post(check_account))
+        // 分享
+        .route("/shares/parse", post(parse_share))
+        .route("/shares/{key}/entries", get(list_entries))
+        // 任务
+        .route("/tasks", get(list_tasks).post(create_tasks))
+        .route("/tasks/{id}", delete(remove_task))
+        .route("/tasks/{id}/pause", post(pause_task))
+        .route("/tasks/{id}/resume", post(resume_task))
+        .route("/tasks/{id}/links", get(task_links))
+        .route("/tasks/{id}/stream", get(stream_task))
+        .route("/tasks/{id}/open", get(open_folder))
+        // 设置 / 历史 / 目录
+        .route("/settings", get(get_settings).put(save_settings))
+        .route("/history", get(list_history).delete(clear_history))
+        .route("/history/{id}", delete(delete_history))
+        .route("/dirs", get(list_dirs))
+}
+
+// ---------------- 基础 ----------------
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Serialize)]
+struct Meta {
+    version: &'static str,
+    app_name: &'static str,
+    pans: Vec<Value>,
+    fnos: bool,
+}
+
+async fn meta(State(_st): State<Arc<AppState>>) -> Json<Meta> {
+    Json(Meta {
+        version: env!("CARGO_PKG_VERSION"),
+        app_name: "si.diyu.gezi",
+        pans: vec![
+            json!({"kind":"quark","label":"夸克网盘","supported":true}),
+            json!({"kind":"uc","label":"UC 网盘","supported":true}),
+            json!({"kind":"aliyun","label":"阿里云盘","supported":true}),
+        ],
+        fnos: std::env::var_os("TRIM_APPDEST").is_some(),
+    })
+}
+
+#[derive(Serialize)]
+struct Bootstrap {
+    user: Value,
+    settings: Settings,
+    accounts: Vec<AccountView>,
+    tasks: Vec<crate::engine::TaskView>,
+}
+
+async fn bootstrap(State(st): State<Arc<AppState>>, user: User) -> AppResult<Json<Bootstrap>> {
+    Ok(Json(Bootstrap {
+        user: json!({ "uid": user.uid, "name": user.name, "is_admin": user.is_admin }),
+        settings: load_settings(&st, user.uid)?,
+        accounts: accounts_view(&st, user.uid)?,
+        tasks: st.engine.list(user.uid),
+    }))
+}
+
+// ---------------- 设置 ----------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    /// 每个网盘单文件连接数
+    #[serde(default = "default_conns")]
+    pub conns: HashMap<String, usize>,
+    /// shared | sequential
+    #[serde(default = "default_storage")]
+    pub storage: String,
+    /// 默认下载目录（NAS 绝对路径）；空 = 应用数据目录
+    #[serde(default)]
+    pub default_dir: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_conns() -> HashMap<String, usize> {
+    HashMap::from([
+        ("quark".to_string(), 64),
+        ("uc".to_string(), 48),
+        ("aliyun".to_string(), 24),
+    ])
+}
+fn default_storage() -> String {
+    "shared".into()
+}
+fn default_theme() -> String {
+    "auto".into()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            conns: default_conns(),
+            storage: default_storage(),
+            default_dir: String::new(),
+            theme: default_theme(),
+        }
+    }
+}
+
+fn load_settings(st: &AppState, uid: i64) -> AppResult<Settings> {
+    let raw = st.db.get_settings(uid)?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
+async fn get_settings(State(st): State<Arc<AppState>>, user: User) -> AppResult<Json<Settings>> {
+    Ok(Json(load_settings(&st, user.uid)?))
+}
+
+async fn save_settings(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(s): Json<Settings>,
+) -> AppResult<Json<Settings>> {
+    st.db.save_settings(user.uid, &serde_json::to_string(&s)?)?;
+    Ok(Json(s))
+}
+
+// ---------------- 账号 ----------------
+
+#[derive(Serialize)]
+struct AccountView {
+    id: String,
+    pan: PanKind,
+    name: String,
+    avatar: String,
+    updated_at: i64,
+}
+
+fn accounts_view(st: &AppState, uid: i64) -> AppResult<Vec<AccountView>> {
+    Ok(st
+        .db
+        .list_accounts(uid)?
+        .into_iter()
+        .map(|a| AccountView {
+            id: a.id,
+            pan: PanKind::from_str(&a.pan).unwrap_or(PanKind::Quark),
+            name: a.name,
+            avatar: a.avatar,
+            updated_at: a.updated_at,
+        })
+        .collect())
+}
+
+async fn list_accounts(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Json<Vec<AccountView>>> {
+    Ok(Json(accounts_view(&st, user.uid)?))
+}
+
+#[derive(Deserialize)]
+struct AddAccountBody {
+    pan: String,
+    #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn add_account(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(body): Json<AddAccountBody>,
+) -> AppResult<Json<AccountView>> {
+    let pan = PanKind::from_str(&body.pan)?;
+    let mut cred = Credential::default();
+    match pan {
+        PanKind::Quark | PanKind::Uc => {
+            let cookie = body.cookie.trim();
+            if cookie.is_empty() {
+                return Err(AppError::bad("请填写 Cookie"));
+            }
+            cred.cookie = cookie.to_string();
+        }
+        PanKind::Aliyun => {
+            if body.refresh_token.trim().is_empty() && body.access_token.trim().is_empty() {
+                return Err(AppError::bad("请填写 refresh_token（推荐）或 access_token"));
+            }
+            cred.refresh_token = body.refresh_token.trim().to_string();
+            cred.access_token = body.access_token.trim().to_string();
+        }
+    }
+
+    let mut client = PanClient::new(pan, cred.clone(), st.http.clone()).await?;
+    let info = client
+        .account_info()
+        .await
+        .map_err(|e| AppError::bad(format!("校验失败：{e}")))?;
+    cred.name = info.name.clone();
+    cred.avatar = info.avatar.clone();
+    cred.user_id = info.user_id.clone();
+    if let Some(updated) = client.updated_credential() {
+        cred.refresh_token = updated.refresh_token.clone();
+        cred.access_token = updated.access_token.clone();
+        cred.expires_at = updated.expires_at;
+        cred.drive_id = updated.drive_id.clone();
+    }
+
+    let encrypted = st.cipher.encrypt(&serde_json::to_string(&cred)?)?;
+    let now = crate::engine::now();
+    let id = format!("{}-{}", pan.as_str(), uuid::Uuid::new_v4().simple());
+    let row = crate::db::AccountRow {
+        id: id.clone(),
+        pan: pan.as_str().to_string(),
+        name: if body.name.trim().is_empty() {
+            cred.name.clone()
+        } else {
+            body.name.trim().to_string()
+        },
+        avatar: cred.avatar.clone(),
+        credential: encrypted,
+        created_at: now,
+        updated_at: now,
+    };
+    st.db.upsert_account(user.uid, &row)?;
+    Ok(Json(AccountView {
+        id,
+        pan,
+        name: row.name,
+        avatar: row.avatar,
+        updated_at: now,
+    }))
+}
+
+async fn delete_account(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    st.db.delete_account(user.uid, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn check_account(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let acc = st
+        .db
+        .get_account(user.uid, &id)?
+        .ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+    let cred: Credential = serde_json::from_str(&st.cipher.decrypt(&acc.credential)?)?;
+    let pan = PanKind::from_str(&acc.pan)?;
+    let mut client = PanClient::new(pan, cred, st.http.clone()).await?;
+    let info = client.account_info().await?;
+    Ok(Json(json!({ "ok": true, "name": info.name, "avatar": info.avatar })))
+}
+
+/// 取某网盘的一条可用账号，构造客户端
+async fn client_for(
+    st: &AppState,
+    uid: i64,
+    pan: PanKind,
+) -> AppResult<(PanClient, String)> {
+    let accounts = st.db.list_accounts(uid)?;
+    let acc = accounts
+        .into_iter()
+        .find(|a| a.pan == pan.as_str())
+        .ok_or_else(|| {
+            AppError::bad(format!(
+                "还没有添加{}账号，请先到「账号」页导入",
+                pan.label()
+            ))
+        })?;
+    let cred: Credential = serde_json::from_str(&st.cipher.decrypt(&acc.credential)?)?;
+    let client = PanClient::new(pan, cred, st.http.clone()).await?;
+    Ok((client, acc.id))
+}
+
+// ---------------- 分享解析 ----------------
+
+#[derive(Deserialize)]
+struct ParseBody {
+    input: String,
+}
+
+#[derive(Serialize)]
+struct ParseResult {
+    share_key: String,
+    pan: PanKind,
+    pan_label: String,
+    share_id: String,
+    entries: Vec<FileEntry>,
+    total: i64,
+    passcode_required: bool,
+    dir_fid: String,
+}
+
+async fn parse_share(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(body): Json<ParseBody>,
+) -> AppResult<Json<ParseResult>> {
+    st.prune_shares();
+    let (pan, share_id, passcode, start_fid) = parse_share_input(&body.input)?;
+    let (mut client, _acc_id) = client_for(&st, user.uid, pan).await?;
+    let mut share = ShareRef::new(pan, share_id.clone(), passcode.clone());
+    client.ensure_share_token(&mut share).await?;
+
+    // 分享本身可能自带子目录（链接里带 32 位 fid）
+    let dir = if start_fid.is_empty() {
+        "0".to_string()
+    } else {
+        start_fid
+    };
+    let (entries, total) = match client.list_share(&mut share, &dir, 1, 100).await {
+        Ok(v) => v,
+        Err(e) => {
+            if passcode.is_empty() {
+                return Ok(Json(ParseResult {
+                    share_key: String::new(),
+                    pan,
+                    pan_label: pan.label().into(),
+                    share_id,
+                    entries: vec![],
+                    total: 0,
+                    passcode_required: true,
+                    dir_fid: dir,
+                }));
+            }
+            return Err(e);
+        }
+    };
+
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    st.shares.insert(
+        key.clone(),
+        CachedShare {
+            uid: user.uid,
+            share: share.clone(),
+            created_at: std::time::Instant::now(),
+        },
+    );
+    Ok(Json(ParseResult {
+        share_key: key,
+        pan,
+        pan_label: pan.label().into(),
+        share_id,
+        entries,
+        total,
+        passcode_required: false,
+        dir_fid: dir,
+    }))
+}
+
+#[derive(Deserialize)]
+struct EntriesQuery {
+    #[serde(default)]
+    dir: String,
+    #[serde(default = "one")]
+    page: u32,
+    #[serde(default = "hundred")]
+    size: u32,
+}
+fn one() -> u32 {
+    1
+}
+fn hundred() -> u32 {
+    100
+}
+
+#[derive(Serialize)]
+struct EntriesResult {
+    entries: Vec<FileEntry>,
+    total: i64,
+    page: u32,
+    size: u32,
+}
+
+async fn list_entries(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(key): Path<String>,
+    Query(q): Query<EntriesQuery>,
+) -> AppResult<Json<EntriesResult>> {
+    let cached = st
+        .shares
+        .get(&key)
+        .ok_or_else(|| AppError::NotFound("分享会话已过期，请重新解析链接".into()))?;
+    if cached.uid != user.uid {
+        return Err(AppError::NotFound("分享会话不存在".into()));
+    }
+    let mut share = cached.share.clone();
+    drop(cached);
+
+    let (mut client, _) = client_for(&st, user.uid, share.pan).await?;
+    let dir = if q.dir.is_empty() { "0" } else { q.dir.as_str() };
+    let (entries, total) = client.list_share(&mut share, dir, q.page, q.size).await?;
+    Ok(Json(EntriesResult {
+        entries,
+        total,
+        page: q.page,
+        size: q.size,
+    }))
+}
+
+// ---------------- 任务 ----------------
+
+#[derive(Deserialize)]
+struct CreateTaskBody {
+    share_key: String,
+    files: Vec<FileEntry>,
+    #[serde(default)]
+    dest_dir: String,
+    #[serde(default)]
+    conns: Option<usize>,
+    #[serde(default)]
+    storage: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateTaskResult {
+    tasks: Vec<crate::engine::TaskView>,
+}
+
+async fn create_tasks(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(body): Json<CreateTaskBody>,
+) -> AppResult<Json<CreateTaskResult>> {
+    if body.files.is_empty() {
+        return Err(AppError::bad("请先选择要下载的文件"));
+    }
+    let cached = st
+        .shares
+        .get(&body.share_key)
+        .ok_or_else(|| AppError::NotFound("分享会话已过期，请重新解析链接".into()))?;
+    if cached.uid != user.uid {
+        return Err(AppError::NotFound("分享会话不存在".into()));
+    }
+    let mut share = cached.share.clone();
+    drop(cached);
+
+    let settings = load_settings(&st, user.uid)?;
+    let dest_raw = if body.dest_dir.trim().is_empty() {
+        settings.default_dir.clone()
+    } else {
+        body.dest_dir.trim().to_string()
+    };
+    let dest_dir = if dest_raw.is_empty() {
+        st.cfg.user_downloads(user.uid)
+    } else {
+        if !dest_raw.starts_with('/') {
+            return Err(AppError::bad("下载目录必须是绝对路径"));
+        }
+        std::path::PathBuf::from(dest_raw)
+    };
+    std::fs::create_dir_all(&dest_dir)?;
+    if !is_writable(&dest_dir) {
+        return Err(AppError::bad(format!(
+            "目录不可写：{}",
+            dest_dir.display()
+        )));
+    }
+
+    let storage = match body.storage.unwrap_or(settings.storage) {
+        s if s == "sequential" => crate::engine::StorageMode::Sequential,
+        _ => crate::engine::StorageMode::Shared,
+    };
+    let conns = body
+        .conns
+        .or_else(|| settings.conns.get(share.pan.as_str()).copied())
+        .unwrap_or(share.pan.default_conns())
+        .clamp(1, 128);
+
+    let (mut client, acc_id) = client_for(&st, user.uid, share.pan).await?;
+    let links = client.download_links(&mut share, &body.files).await?;
+    if links.is_empty() {
+        return Err(AppError::upstream("服务端没有返回下载地址"));
+    }
+    // 只保留选中的文件对应的链接
+    let selected: Vec<_> = links
+        .iter()
+        .filter(|l| body.files.iter().any(|f| f.fid == l.fid))
+        .cloned()
+        .collect();
+    let links = if selected.is_empty() { links } else { selected };
+
+    let mut views = Vec::new();
+    for f in &body.files {
+        let file_links: Vec<_> = links
+            .iter()
+            .filter(|l| l.fid == f.fid)
+            .cloned()
+            .collect();
+        let links_for_task = if file_links.is_empty() {
+            links.clone()
+        } else {
+            file_links
+        };
+        let task = st.engine.spawn(
+            user.uid,
+            share.pan,
+            f.name.clone(),
+            dest_dir.clone(),
+            vec![f.clone()],
+            links_for_task,
+            acc_id.clone(),
+            share.clone(),
+            conns,
+            storage,
+        );
+        views.push(task.view());
+    }
+    Ok(Json(CreateTaskResult { tasks: views }))
+}
+
+async fn list_tasks(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Json<Vec<crate::engine::TaskView>>> {
+    Ok(Json(st.engine.list(user.uid)))
+}
+
+async fn pause_task(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    task.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    *task.status.write() = crate::engine::TaskStatus::Paused;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn resume_task(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    task.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    *task.status.write() = crate::engine::TaskStatus::Running;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn remove_task(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> AppResult<Json<Value>> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    task.cancel.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    st.engine.remove(&id);
+    if q.get("delete_file").map(|v| v == "true").unwrap_or(false) {
+        let _ = std::fs::remove_file(&task.temp_path);
+        let _ = std::fs::remove_file(&task.dest_path);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LinkQuery {
+    #[serde(default)]
+    fmt: String,
+}
+
+async fn task_links(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+    Query(q): Query<LinkQuery>,
+) -> AppResult<Response> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    let links = task.links.read().clone();
+    let link = links
+        .first()
+        .ok_or_else(|| AppError::NotFound("没有可用直链".into()))?;
+    let text = match q.fmt.as_str() {
+        "curl" => format!(
+            "curl -L -o '{}' -H 'User-Agent: {}' -H 'Referer: {}' '{}'",
+            task.name,
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(""),
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(""),
+            link.url
+        ),
+        "aria2" => format!(
+            "{}\n  dir={}\n  out={}\n  header=User-Agent: {}\n  header=Referer: {}",
+            link.url,
+            task.dest_path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            task.name,
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(""),
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        ),
+        _ => format!(
+            "{}\nUser-Agent: {}\nReferer: {}\n",
+            link.url,
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or(""),
+            link.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("")
+        ),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"links.txt\"",
+            ),
+        ],
+        text,
+    )
+        .into_response())
+}
+
+async fn open_folder(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    Ok(Json(json!({
+        "path": task.dest_path.display().to_string(),
+        "exists": task.dest_path.exists(),
+    })))
+}
+
+/// 边下边播：按 HTTP Range 输出本地文件（下载中的 .gezi-part 也能播）
+async fn stream_task(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let task = st
+        .engine
+        .get(&id)
+        .filter(|t| t.uid == user.uid)
+        .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
+    let path = if task.dest_path.exists() {
+        task.dest_path.clone()
+    } else {
+        task.temp_path.clone()
+    };
+    if !path.exists() {
+        return Err(AppError::NotFound("文件尚未开始写入".into()));
+    }
+
+    let mut file = tokio::fs::File::open(&path).await?;
+    let len = file.metadata().await?.len();
+    let mime = mime_for(&path);
+
+    // 解析 Range
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range(v, len));
+
+    match range {
+        Some((start, end)) => {
+            let take = end - start + 1;
+            file.seek(std::io::SeekFrom::Start(start)).await?;
+            let reader = file.take(take);
+            let body = Body::from_stream(ReaderStream::new(reader));
+            let mut resp = Response::new(body);
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+                    .unwrap_or(HeaderValue::from_static("")),
+            );
+            resp.headers_mut().insert(
+                header::ACCEPT_RANGES,
+                HeaderValue::from_static("bytes"),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&take.to_string()).unwrap(),
+            );
+            Ok(resp)
+        }
+        None => {
+            let body = Body::from_stream(ReaderStream::new(file));
+            let mut resp = Response::new(body);
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            resp.headers_mut().insert(
+                header::ACCEPT_RANGES,
+                HeaderValue::from_static("bytes"),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            Ok(resp)
+        }
+    }
+}
+
+fn parse_range(raw: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = raw.strip_prefix("bytes=")?;
+    let (s, e) = spec.split_once('-')?;
+    let start: u64 = s.trim().parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if e.trim().is_empty() {
+        len - 1
+    } else {
+        e.trim().parse::<u64>().unwrap_or(len - 1).min(len - 1)
+    };
+    Some((start, end))
+}
+
+fn mime_for(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------- 历史 ----------------
+
+async fn list_history(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Json<Vec<crate::db::HistoryRow>>> {
+    Ok(Json(st.db.list_history(user.uid, 200)?))
+}
+
+async fn clear_history(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Json<Value>> {
+    st.db.clear_history(user.uid)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_history(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    st.db.delete_history(user.uid, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------- 目录浏览 ----------------
+
+#[derive(Deserialize)]
+struct DirQuery {
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Serialize)]
+struct DirEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+}
+
+async fn list_dirs(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Query(q): Query<DirQuery>,
+) -> AppResult<Json<Value>> {
+    let base = if q.path.trim().is_empty() {
+        st.cfg.user_downloads(user.uid)
+    } else {
+        std::path::PathBuf::from(q.path.trim())
+    };
+    let base_str = base.to_string_lossy().to_string();
+    let data_root = st.cfg.data_root.to_string_lossy().to_string();
+    if !base_str.starts_with("/vol") && !base_str.starts_with(&data_root) {
+        return Err(AppError::bad("只能浏览 /vol* 下的目录"));
+    }
+    let mut entries = Vec::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&base).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let meta = match e.metadata().await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            entries.push(DirEntry {
+                name,
+                path: e.path().display().to_string(),
+                is_dir: meta.is_dir(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    let parent = base
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "path": base.display().to_string(),
+        "parent": parent,
+        "entries": entries,
+        "default": st.cfg.user_downloads(user.uid).display().to_string(),
+    })))
+}
+
+fn is_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".gezi-write-test");
+    match std::fs::write(&probe, b"ok") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}

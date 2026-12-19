@@ -1,0 +1,25 @@
+#!/bin/bash
+### 鸽子下载：卸载后清理（仅当用户选择彻底删除）
+
+if [ "${wizard_keep_data}" != "true" ]; then
+  if [ -n "${TRIM_DATA_SHARE_PATHS}" ]; then
+    IFS=':' read -ra SHARE_PATHS <<< "${TRIM_DATA_SHARE_PATHS}"
+    for p in "${SHARE_PATHS[@]}"; do
+      if [ -n "$p" ] && [ -d "$p" ]; then
+        rm -rf "$p"
+      fi
+    done
+  fi
+  if [ -d "/var/apps/si.diyu.gezi/shares" ]; then
+    rm -rf /var/apps/si.diyu.gezi/shares/*
+  fi
+  for dir in "${TRIM_PKGVAR}" "${TRIM_PKGETC}" "${TRIM_PKGHOME}" "${TRIM_PKGTMP}"; do
+    if [ -n "$dir" ] && [ -d "$dir" ]; then
+      rm -rf "$dir"
+    fi
+  done
+  rm -rf /vol1/@appshare/si.diyu.gezi /vol2/@appshare/si.diyu.gezi /vol3/@appshare/si.diyu.gezi
+  [ -n "${TRIM_APPDEST_VOL}" ] && rm -rf "${TRIM_APPDEST_VOL}/@appshare/si.diyu.gezi"
+fi
+
+exit 0

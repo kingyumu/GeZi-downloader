@@ -1,0 +1,14 @@
+appname               = si.diyu.gezi
+version               = 1.0.0
+display_name          = 鸽子下载
+desc                  = 四网盘（夸克 / UC / 阿里云盘）分享链接下载工具：免转存直链、多连接分片、断点续传，直接把文件下载到 NAS。<br/>声明：非官方客户端，由第三方开发者提供，与飞牛官方无关；请仅用于下载你有权访问的内容
+platform              = x86
+source                = thirdparty
+maintainer            = kingyumu
+distributor           = kingyumu
+desktop_uidir         = ui
+desktop_applaunchname = si.diyu.gezi.main
+micro_app             = true
+ctl_stop              = true
+os_min_version        = 1.2.0401
+changelog             = 1.0.0：首个 Rust + React 重写版本，支持夸克 / UC / 阿里云盘解析与免转存下载、多连接分片、暂停续传、边下边播、历史与多账号

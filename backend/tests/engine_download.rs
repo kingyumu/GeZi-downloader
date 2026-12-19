@@ -1,0 +1,401 @@
+// GeZi for fnOS —— 下载引擎集成测试
+// 用本地 mock HTTP 服务器验证：分片并发、定位写入、sha256 一致、暂停/续传路径。
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use gezi_backend::config::Config;
+use gezi_backend::crypto::Cipher;
+use gezi_backend::db::Db;
+use gezi_backend::engine::{Engine, StorageMode, TaskStatus};
+use gezi_backend::pan::{DownloadLink, FileEntry, PanKind, ShareRef};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// 极简 HTTP/1.1 服务器：只支持 GET + Range
+async fn spawn_mock_server(data: Arc<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                continue;
+            };
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut range: Option<(u64, u64)> = None;
+                for line in req.lines() {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                        let v = v.trim();
+                        if let Some(spec) = v.strip_prefix("bytes=") {
+                            if let Some((a, b)) = spec.split_once('-') {
+                                let start: u64 = a.trim().parse().unwrap_or(0);
+                                let end: u64 = b
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or(data.len() as u64 - 1)
+                                    .min(data.len() as u64 - 1);
+                                range = Some((start, end));
+                            }
+                        }
+                    }
+                }
+                let total = data.len() as u64;
+                let (start, end) = range.unwrap_or((0, total - 1));
+                let slice = &data[start as usize..=(end as usize)];
+                let head = if range.is_some() {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len(), start, end, total
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+fn test_config(root: &std::path::Path) -> Arc<Config> {
+    Arc::new(Config {
+        socket_path: None,
+        port: 0,
+        gateway_prefix: "/app/si-diyu-gezi".into(),
+        static_dir: None,
+        data_root: root.join("data"),
+        etc_dir: root.join("etc"),
+        app_dest: root.join("app"),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_multipart_file_with_correct_bytes() {
+    // 3.5 MiB 随机数据，足以切成多个分片
+    let size = 3 * 1024 * 1024 + 12345;
+    let mut data = vec![0u8; size];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let data = Arc::new(data);
+    let url = spawn_mock_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let http = reqwest::Client::new();
+    let engine = Arc::new(Engine::new(cfg.clone(), db, http, cipher, 32));
+
+    let link = DownloadLink {
+        fid: "f1".into(),
+        name: "test.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+    };
+    let entry = FileEntry {
+        fid: "f1".into(),
+        name: "test.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let dest = tmp.path().join("out");
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "test.bin".into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "share".into(), String::new()),
+        8,
+        StorageMode::Shared,
+    );
+
+    let mut ok = false;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let st = *task.status.read();
+        if st == TaskStatus::Done {
+            ok = true;
+            break;
+        }
+        if st == TaskStatus::Failed {
+            panic!("任务失败: {}", task.error.read());
+        }
+    }
+    assert!(ok, "任务超时未完成");
+
+    let written = tokio::fs::read(dest.join("test.bin")).await.unwrap();
+    assert_eq!(written.len(), data.len(), "文件长度不一致");
+    assert_eq!(written, data.as_ref().to_vec(), "文件内容不一致");
+}
+
+/// 顺序写模式：单连接也要能正确落盘
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequential_mode_writes_correct_file() {
+    let size = 2 * 1024 * 1024 + 7;
+    let data = Arc::new((0..size).map(|i| (i % 97) as u8).collect::<Vec<_>>());
+    let url = spawn_mock_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 16));
+
+    let link = DownloadLink {
+        fid: "f".into(),
+        name: "seq.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+    };
+    let entry = FileEntry {
+        fid: "f".into(),
+        name: "seq.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let dest = tmp.path().join("out2");
+    let task = engine.spawn(
+        0,
+        PanKind::Uc,
+        "seq.bin".into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Uc, "s".into(), String::new()),
+        8,
+        StorageMode::Sequential,
+    );
+
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match *task.status.read() {
+            TaskStatus::Done => break,
+            TaskStatus::Failed => panic!("任务失败: {}", task.error.read()),
+            _ => {}
+        }
+    }
+    assert_eq!(*task.status.read(), TaskStatus::Done);
+    let written = tokio::fs::read(dest.join("seq.bin")).await.unwrap();
+    assert_eq!(written, data.as_ref().to_vec());
+}
+
+/// 失败不判死：直链一开始返回 500，重试后恢复（这里用坏链接验证会进入 failed 而非 panic）
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_link_fails_gracefully() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+
+    let link = DownloadLink {
+        fid: "f".into(),
+        name: "bad.bin".into(),
+        size: 1024,
+        url: "http://127.0.0.1:1/not-exists".into(),
+        headers: vec![],
+    };
+    let entry = FileEntry {
+        fid: "f".into(),
+        name: "bad.bin".into(),
+        size: 1024,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "bad.bin".into(),
+        tmp.path().join("out3"),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        2,
+        StorageMode::Shared,
+    );
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let st = *task.status.read();
+        if st == TaskStatus::Failed {
+            assert!(!task.error.read().is_empty(), "失败应有原因");
+            return;
+        }
+        if st == TaskStatus::Done {
+            panic!("坏链接不应成功");
+        }
+    }
+    panic!("坏链接应当以 failed 结束，而不是一直挂着");
+}
+
+#[allow(dead_code)]
+fn _unused(_: PathBuf) {}
+
+/// 慢速服务器：用于验证暂停能在缓冲区粒度内生效
+async fn spawn_slow_server(data: Arc<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                continue;
+            };
+            let data = data.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut range: Option<(u64, u64)> = None;
+                for line in req.lines() {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                        if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                            if let Some((a, b)) = spec.split_once('-') {
+                                let start: u64 = a.trim().parse().unwrap_or(0);
+                                let end: u64 = b
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or(data.len() as u64 - 1)
+                                    .min(data.len() as u64 - 1);
+                                range = Some((start, end));
+                            }
+                        }
+                    }
+                }
+                let total = data.len() as u64;
+                let (start, end) = range.unwrap_or((0, total - 1));
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    end - start + 1,
+                    start,
+                    end,
+                    total
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let mut pos = start as usize;
+                while pos <= end as usize {
+                    let upto = (pos + 16384).min(end as usize + 1);
+                    if sock.write_all(&data[pos..upto]).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    pos = upto;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/slow.bin")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_stops_progress_and_resume_finishes() {
+    let size = 2 * 1024 * 1024;
+    let data = Arc::new((0..size).map(|i| (i % 113) as u8).collect::<Vec<_>>());
+    let url = spawn_slow_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+
+    let link = DownloadLink {
+        fid: "p".into(),
+        name: "pause.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+    };
+    let entry = FileEntry {
+        fid: "p".into(),
+        name: "pause.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "pause.bin".into(),
+        tmp.path().join("out4"),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        1,
+        StorageMode::Shared,
+    );
+
+    // 等它真正开始写入
+    let mut started = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if task.done.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "任务没有开始写入");
+
+    // 暂停
+    task.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    *task.status.write() = TaskStatus::Paused;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let d1 = task.done.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let d2 = task.done.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        d2.saturating_sub(d1) < 512 * 1024,
+        "暂停后仍在大量写入：{d1} -> {d2}"
+    );
+    assert_eq!(*task.status.read(), TaskStatus::Paused);
+
+    // 继续
+    task.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+    *task.status.write() = TaskStatus::Running;
+    let mut done = false;
+    for _ in 0..600 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match *task.status.read() {
+            TaskStatus::Done => {
+                done = true;
+                break;
+            }
+            TaskStatus::Failed => panic!("继续后失败: {}", task.error.read()),
+            _ => {}
+        }
+    }
+    assert!(done, "继续后没有完成");
+    let written = tokio::fs::read(tmp.path().join("out4").join("pause.bin"))
+        .await
+        .unwrap();
+    assert_eq!(written, data.as_ref().to_vec(), "暂停续传后文件内容不一致");
+}

@@ -1,0 +1,4 @@
+#!/bin/bash
+
+### 鸽子下载：config_callback
+exit 0

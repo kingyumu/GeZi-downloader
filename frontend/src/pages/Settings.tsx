@@ -1,0 +1,244 @@
+import {
+  BulbOutlined,
+  FolderOpenOutlined,
+  GithubOutlined,
+  HddOutlined,
+  InfoCircleOutlined,
+  SaveOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons'
+import {
+  App as AntApp,
+  Button,
+  Card,
+  Col,
+  Divider,
+  Input,
+  InputNumber,
+  Row,
+  Segmented,
+  Slider,
+  Space,
+  Tag,
+  Typography,
+} from 'antd'
+import { useEffect, useState } from 'react'
+import { api } from '../api'
+import DirPicker from '../components/DirPicker'
+import type { Settings } from '../types'
+import { useTheme } from '../theme'
+import { panMeta } from '../util'
+
+interface Props {
+  settings: Settings
+  onSaved: (s: Settings) => void
+}
+
+export default function SettingsPage({ settings, onSaved }: Props) {
+  const { message } = AntApp.useApp()
+  const { setTheme } = useTheme()
+  const [form, setForm] = useState<Settings>(settings)
+  const [saving, setSaving] = useState(false)
+  const [dirOpen, setDirOpen] = useState(false)
+  const [version, setVersion] = useState('')
+
+  useEffect(() => {
+    void api
+      .meta()
+      .then((m) => setVersion(m.version))
+      .catch(() => {})
+  }, [])
+
+  const setConn = (pan: string, v: number) =>
+    setForm((f) => ({ ...f, conns: { ...f.conns, [pan]: v } }))
+
+  const save = async (patch?: Partial<Settings>) => {
+    const next = { ...form, ...patch }
+    setSaving(true)
+    try {
+      const saved = await api.saveSettings(next)
+      setForm(saved)
+      onSaved(saved)
+      message.success('设置已保存')
+    } catch (e) {
+      message.error((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <FolderOpenOutlined />
+            下载位置
+          </Space>
+        }
+      >
+        <Space.Compact style={{ width: '100%', maxWidth: 640 }}>
+          <Input
+            value={form.default_dir}
+            onChange={(e) => setForm((f) => ({ ...f, default_dir: e.target.value }))}
+            placeholder="留空 = 应用数据目录（推荐），也可填 /vol1/1000/Downloads"
+          />
+          <Button onClick={() => setDirOpen(true)}>选择</Button>
+        </Space.Compact>
+        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
+          默认目录在应用共享目录内，卸载时可选保留数据。自定义目录需要应用有写权限。
+        </Typography.Text>
+      </Card>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <HddOutlined />
+            落盘方式
+          </Space>
+        }
+        extra={<Tag style={{ borderRadius: 20 }}>{form.storage === 'shared' ? '共写' : '顺序写'}</Tag>}
+      >
+        <Segmented
+          value={form.storage}
+          onChange={(v) => setForm((f) => ({ ...f, storage: v as Settings['storage'] }))}
+          options={[
+            { label: '共写（固态盘推荐）', value: 'shared' },
+            { label: '顺序写（机械盘保护）', value: 'sequential' },
+          ]}
+        />
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 10, marginBottom: 0 }}>
+          共写：多连接直接按偏移写入同一文件，速度快、适合 SSD。顺序写：单连接顺序落盘，减少机械盘寻道，
+          但该模式下不提供边下边播。
+        </Typography.Paragraph>
+      </Card>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <ThunderboltOutlined />
+            每网盘连接数
+          </Space>
+        }
+        extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>NAS 上建议 16–64</Typography.Text>}
+      >
+        <Row gutter={[24, 8]}>
+          {(['quark', 'uc', 'aliyun'] as const).map((pan) => {
+            const value = form.conns[pan] ?? 32
+            return (
+              <Col xs={24} md={8} key={pan}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                  <div
+                    className="gezi-pan-badge"
+                    style={{ width: 22, height: 22, borderRadius: 7, fontSize: 9, background: panMeta[pan].color }}
+                  >
+                    {panMeta[pan].short}
+                  </div>
+                  <Typography.Text>{panMeta[pan].label}</Typography.Text>
+                </div>
+                <Slider
+                  min={1}
+                  max={128}
+                  value={value}
+                  onChange={(v) => setConn(pan, v)}
+                  tooltip={{ formatter: (v) => `${v} 连接` }}
+                />
+                <InputNumber
+                  size="small"
+                  min={1}
+                  max={128}
+                  value={value}
+                  onChange={(v) => v && setConn(pan, v)}
+                  style={{ width: 96 }}
+                  addonAfter="连接"
+                />
+              </Col>
+            )
+          })}
+        </Row>
+      </Card>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <BulbOutlined />
+            外观
+          </Space>
+        }
+      >
+        <Segmented
+          value={form.theme}
+          onChange={(v) => {
+            const theme = v as Settings['theme']
+            setForm((f) => ({ ...f, theme }))
+            setTheme(theme)
+          }}
+          options={[
+            { label: '跟随系统', value: 'auto' },
+            { label: '亮色', value: 'light' },
+            { label: '深色', value: 'dark' },
+          ]}
+        />
+      </Card>
+
+      <Divider style={{ margin: '4px 0' }} />
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+        <Button type="primary" size="large" icon={<SaveOutlined />} loading={saving} onClick={() => save()}>
+          保存设置
+        </Button>
+      </div>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <InfoCircleOutlined />
+            关于
+          </Space>
+        }
+        extra={<Tag style={{ borderRadius: 20 }}>v{version || '—'}</Tag>}
+      >
+        <Typography.Paragraph style={{ marginBottom: 8 }}>
+          鸽子下载 · GeZi for fnOS —— 非官方第三方客户端，与各网盘服务商及飞牛官方无隶属关系。
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+          开源协议 AGPL-3.0：按第 13 条，通过网络使用本应用的用户有权获得对应源码。
+          本应用源自 huaotem-bot/GeZi-downloader（Copyright (C) 2026 Yi Yuan）。
+        </Typography.Paragraph>
+        <Space wrap>
+          <Button
+            size="small"
+            icon={<GithubOutlined />}
+            href="https://github.com/kingyumu/GeZi-downloader"
+            target="_blank"
+            rel="noreferrer"
+          >
+            查看源码
+          </Button>
+          <Button
+            size="small"
+            href="https://www.gnu.org/licenses/agpl-3.0.html"
+            target="_blank"
+            rel="noreferrer"
+          >
+            许可证全文
+          </Button>
+        </Space>
+      </Card>
+
+      <DirPicker
+        open={dirOpen}
+        value={form.default_dir}
+        onClose={() => setDirOpen(false)}
+        onOk={(p) => {
+          setForm((f) => ({ ...f, default_dir: p }))
+          setDirOpen(false)
+        }}
+      />
+    </Space>
+  )
+}

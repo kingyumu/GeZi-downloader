@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "si.diyu.gezi.main": {
+      "title": "鸽子下载",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "",
+      "gatewayPrefix": "/app/si-diyu-gezi",
+      "gatewaySocket": "app.sock",
+      "url": "/app/si-diyu-gezi",
+      "allUsers": true
+    }
+  }
+}

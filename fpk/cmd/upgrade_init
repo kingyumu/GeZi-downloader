@@ -1,0 +1,4 @@
+#!/bin/bash
+
+### 鸽子下载：upgrade_init
+exit 0
