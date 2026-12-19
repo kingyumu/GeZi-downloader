@@ -73,11 +73,31 @@ impl PanClient {
         }
     }
 
-    /// 阿里会轮换 refresh_token，需要回写
+    /// 凭证有变化时返回最新值（阿里轮换 refresh_token、夸克/UC 续期 Cookie）
     pub fn updated_credential(&self) -> Option<Credential> {
         match &self.inner {
             Inner::Aliyun(c) => Some(c.cred.clone()),
-            _ => None,
+            Inner::QuarkUc(c) => {
+                let cookie = c.cookie_string();
+                if cookie != self.cred.cookie {
+                    let mut next = self.cred.clone();
+                    next.cookie = cookie;
+                    Some(next)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// 主动续期（夸克/UC 的 __puus）；阿里由 ensure_access_token 自动处理
+    pub async fn refresh_web_cookie(&self) -> AppResult<()> {
+        match &self.inner {
+            Inner::QuarkUc(c) => {
+                c.refresh_cookie().await?;
+                Ok(())
+            }
+            Inner::Aliyun(_) => Ok(()),
         }
     }
 }

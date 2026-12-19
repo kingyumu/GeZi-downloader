@@ -125,6 +125,8 @@ async fn main() -> anyhow::Result<()> {
             ("Origin".into(), "https://pan.quark.cn".into()),
             ("Cookie".into(), cookie.clone()),
         ],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let task = engine.spawn(
         1000,

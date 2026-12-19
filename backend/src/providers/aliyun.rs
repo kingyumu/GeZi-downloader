@@ -365,6 +365,8 @@ impl AliyunClient {
                             ("Referer".to_string(), profile.referer.to_string()),
                             ("Accept".to_string(), "*/*".to_string()),
                         ],
+                        md5: String::new(),
+                        sha1: str_at(&v, &["content_hash"]).unwrap_or("").to_string(),
                     });
                 }
                 Err(e) => errors.push(format!("{}：{e}", f.name)),

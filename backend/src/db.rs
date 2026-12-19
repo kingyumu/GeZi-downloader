@@ -34,6 +34,11 @@ pub struct HistoryRow {
 }
 
 impl Db {
+    /// 供同 crate 的任务表扩展使用
+    pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.conn.lock()
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -70,6 +75,28 @@ impl Db {
                 uid INTEGER PRIMARY KEY,
                 json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS shares (
+                key TEXT PRIMARY KEY,
+                uid INTEGER NOT NULL,
+                json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                uid INTEGER NOT NULL,
+                pan TEXT NOT NULL,
+                name TEXT NOT NULL,
+                dest_dir TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                status TEXT NOT NULL,
+                total INTEGER NOT NULL DEFAULT 0,
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_uid ON tasks(uid, created_at DESC);
             "#,
         )?;
         Ok(Self {

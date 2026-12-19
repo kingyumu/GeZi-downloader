@@ -30,7 +30,7 @@ export interface TaskView {
   created_at: number
   finished_at: number
   conns: number
-  storage: 'shared' | 'sequential'
+  storage: 'auto' | 'shared' | 'sequential'
   chunks_total: number
   chunks_done: number
   can_play: boolean
@@ -47,9 +47,11 @@ export interface HistoryRow {
 
 export interface Settings {
   conns: Record<string, number>
-  storage: 'shared' | 'sequential'
+  storage: 'auto' | 'shared' | 'sequential'
   default_dir: string
   theme: 'auto' | 'light' | 'dark'
+  default_accounts?: Record<string, string>
+  max_speed_kbps?: number
 }
 
 export interface ParseResult {

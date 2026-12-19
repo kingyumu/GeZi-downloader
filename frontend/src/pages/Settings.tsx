@@ -109,19 +109,24 @@ export default function SettingsPage({ settings, onSaved }: Props) {
             落盘方式
           </Space>
         }
-        extra={<Tag style={{ borderRadius: 20 }}>{form.storage === 'shared' ? '共写' : '顺序写'}</Tag>}
+        extra={
+          <Tag style={{ borderRadius: 20 }}>
+            {form.storage === 'auto' ? '自动' : form.storage === 'shared' ? '共写' : '顺序写'}
+          </Tag>
+        }
       >
         <Segmented
           value={form.storage}
           onChange={(v) => setForm((f) => ({ ...f, storage: v as Settings['storage'] }))}
           options={[
-            { label: '共写（固态盘推荐）', value: 'shared' },
-            { label: '顺序写（机械盘保护）', value: 'sequential' },
+            { label: '自动（按磁盘类型）', value: 'auto' },
+            { label: '共写（固态盘）', value: 'shared' },
+            { label: '顺序写（机械盘）', value: 'sequential' },
           ]}
         />
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 10, marginBottom: 0 }}>
-          共写：多连接直接按偏移写入同一文件，速度快、适合 SSD。顺序写：单连接顺序落盘，减少机械盘寻道，
-          但该模式下不提供边下边播。
+          自动：按目标磁盘是否机械盘选择（机械盘走顺序写，其余共写）。顺序写会先下到分片文件再顺序合并，
+          减少机械盘寻道，但该模式下不提供边下边播。
         </Typography.Paragraph>
       </Card>
 
@@ -177,6 +182,33 @@ export default function SettingsPage({ settings, onSaved }: Props) {
             )
           })}
         </Row>
+      </Card>
+
+      <Card
+        variant="outlined"
+        title={
+          <Space>
+            <ThunderboltOutlined />
+            全局限速
+          </Space>
+        }
+        extra={
+          <Tag style={{ borderRadius: 20 }}>
+            {form.max_speed_kbps ? `${form.max_speed_kbps} KB/s` : '不限速'}
+          </Tag>
+        }
+      >
+        <Slider
+          min={0}
+          max={20480}
+          step={128}
+          value={form.max_speed_kbps ?? 0}
+          onChange={(v) => setForm((f) => ({ ...f, max_speed_kbps: v }))}
+          tooltip={{ formatter: (v) => (v ? `${v} KB/s` : '不限速') }}
+        />
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          所有任务共享的下载速率上限，0 表示不限速。NAS 上夜间下载时建议设一个上限，避免占满带宽。
+        </Typography.Text>
       </Card>
 
       <Card

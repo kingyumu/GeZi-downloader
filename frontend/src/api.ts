@@ -60,6 +60,8 @@ export const api = {
     request<{ ok: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
   checkAccount: (id: string) =>
     request<{ ok: boolean; name: string }>(`/api/accounts/${id}/check`, { method: 'POST' }),
+  setDefaultAccount: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/accounts/${id}/default`, { method: 'POST' }),
 
   parse: (input: string) =>
     request<ParseResult>('/api/shares/parse', {

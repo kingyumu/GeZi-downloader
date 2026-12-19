@@ -9,3 +9,4 @@ pub mod pan;
 pub mod providers;
 pub mod routes;
 pub mod state;
+pub mod task_store;

@@ -1,6 +1,7 @@
 import {
   CloudDownloadOutlined,
   CopyOutlined,
+  QrcodeOutlined,
   FileOutlined,
   FolderFilled,
   FolderOpenOutlined,
@@ -35,6 +36,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useEffect, useMemo, useRef, useState } from 'react'
+
 import { api } from '../api'
 import DirPicker from '../components/DirPicker'
 import type { Account, FileEntry, ParseResult, Settings } from '../types'
@@ -85,6 +87,8 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
   const [creating, setCreating] = useState(false)
   const [passOpen, setPassOpen] = useState(false)
   const [passcode, setPasscode] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const [recent, setRecent] = useState<string[]>([])
   const [defaultDir, setDefaultDir] = useState('')
   const resultRef = useRef<HTMLDivElement>(null)
 
@@ -93,7 +97,63 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
       .dirs('')
       .then((d) => setDefaultDir(d.default))
       .catch(() => {})
+    try {
+      const raw = localStorage.getItem('gezi:recent')
+      if (raw) setRecent(JSON.parse(raw) as string[])
+    } catch {
+      /* 忽略 */
+    }
   }, [])
+
+  const remember = (text: string) => {
+    const next = [text, ...recent.filter((x) => x !== text)].slice(0, 5)
+    setRecent(next)
+    try {
+      localStorage.setItem('gezi:recent', JSON.stringify(next))
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  const decodeQrFile = async (file: File) => {
+    try {
+      // 按需加载，避免首屏多背 130KB
+      const { default: jsQR } = await import('jsqr')
+      const bitmap = await createImageBitmap(file)
+      const canvas = document.createElement('canvas')
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      ctx.drawImage(bitmap, 0, 0)
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      const code = jsQR(img.data, img.width, img.height)
+      if (code?.data) {
+        setInput(code.data)
+        message.success('已识别二维码内容')
+        void doParse(code.data)
+      } else {
+        message.warning('图片里没有识别到二维码')
+      }
+    } catch (e) {
+      message.error(`图片解析失败：${(e as Error).message}`)
+    }
+  }
+
+  const onDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setDragging(false)
+    const file = e.dataTransfer.files?.[0]
+    if (file && file.type.startsWith('image/')) {
+      await decodeQrFile(file)
+      return
+    }
+    const text = e.dataTransfer.getData('text/plain')
+    if (text) {
+      setInput(text)
+      void doParse(text)
+    }
+  }
 
   // 解析成功后把结果滚进视野（手机上尤其需要）
   useEffect(() => {
@@ -117,6 +177,7 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
         return
       }
       setResult(r)
+      remember(text)
       setEntries(r.entries)
       setSelected([])
       setSelectedRows([])
@@ -257,7 +318,16 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
         />
       )}
 
-      <div className="gezi-hero">
+      <div
+        className="gezi-hero"
+        onDragOver={(e) => {
+          e.preventDefault()
+          setDragging(true)
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={onDrop}
+        style={dragging ? { outline: '2px dashed rgba(255,255,255,0.85)', outlineOffset: -6 } : undefined}
+      >
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: 0.2 }}>
             粘贴分享链接，直接落到 NAS
@@ -286,6 +356,12 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onPressEnter={() => doParse(input)}
+            onPaste={(e) => {
+              const text = e.clipboardData.getData('text')
+              if (/pan\.quark\.cn|drive\.uc\.cn|alipan\.com|aliyundrive\.com/.test(text)) {
+                setTimeout(() => doParse(text), 100)
+              }
+            }}
           />
           <Button
             size="large"
@@ -323,8 +399,60 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
               清空
             </Button>
           )}
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              cursor: 'pointer',
+              fontSize: 12,
+              border: '1px solid rgba(255,255,255,0.6)',
+              borderRadius: 6,
+              padding: '1px 10px',
+              height: 24,
+              color: '#fff',
+            }}
+          >
+            <QrcodeOutlined />
+            识别二维码图片
+            <input
+              type="file"
+              accept="image/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) void decodeQrFile(f)
+                e.target.value = ''
+              }}
+            />
+          </label>
+          {(dragging ? false : true) && (
+            <Typography.Text style={{ color: 'rgba(255,255,255,0.75)', fontSize: 12 }}>
+              也可以把链接或二维码截图拖进来
+            </Typography.Text>
+          )}
         </Space>
       </div>
+
+      {recent.length > 0 && (
+        <Space wrap size={8}>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            最近：
+          </Typography.Text>
+          {recent.map((r) => (
+            <Tag
+              key={r}
+              style={{ cursor: 'pointer', borderRadius: 20, maxWidth: 380, overflow: 'hidden' }}
+              onClick={() => {
+                setInput(r)
+                void doParse(r)
+              }}
+            >
+              {r.length > 46 ? `${r.slice(0, 46)}…` : r}
+            </Tag>
+          ))}
+        </Space>
+      )}
 
       {!result && (
         <Row gutter={[14, 14]}>

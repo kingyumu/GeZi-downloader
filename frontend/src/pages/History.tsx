@@ -1,5 +1,5 @@
 import { DeleteOutlined, HistoryOutlined, ReloadOutlined } from '@ant-design/icons'
-import { App as AntApp, Button, Card, Empty, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd'
+import { App as AntApp, Button, Card, Empty, Input, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
@@ -10,6 +10,7 @@ export default function History() {
   const { message } = AntApp.useApp()
   const [rows, setRows] = useState<HistoryRow[]>([])
   const [loading, setLoading] = useState(false)
+  const [keyword, setKeyword] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -115,6 +116,13 @@ export default function History() {
         </Space>
       }
     >
+      <Input.Search
+        allowClear
+        placeholder="搜索文件名或保存路径"
+        value={keyword}
+        onChange={(e) => setKeyword(e.target.value)}
+        style={{ maxWidth: 320, marginBottom: 12 }}
+      />
       {rows.length === 0 && !loading ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有完成的下载" />
       ) : (
@@ -122,7 +130,12 @@ export default function History() {
           rowKey="id"
           size="middle"
           loading={loading}
-          dataSource={rows}
+          dataSource={rows.filter(
+            (r) =>
+              !keyword ||
+              r.name.toLowerCase().includes(keyword.toLowerCase()) ||
+              r.path.toLowerCase().includes(keyword.toLowerCase()),
+          )}
           columns={columns}
           pagination={{ pageSize: 20, hideOnSinglePage: true }}
         />

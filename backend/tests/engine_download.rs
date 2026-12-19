@@ -104,6 +104,8 @@ async fn downloads_multipart_file_with_correct_bytes() {
         size: size as i64,
         url,
         headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let entry = FileEntry {
         fid: "f1".into(),
@@ -165,6 +167,8 @@ async fn sequential_mode_writes_correct_file() {
         size: size as i64,
         url,
         headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let entry = FileEntry {
         fid: "f".into(),
@@ -209,6 +213,7 @@ async fn bad_link_fails_gracefully() {
     let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
     let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
     let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+    engine.set_retry_delay(0);
 
     let link = DownloadLink {
         fid: "f".into(),
@@ -216,6 +221,8 @@ async fn bad_link_fails_gracefully() {
         size: 1024,
         url: "http://127.0.0.1:1/not-exists".into(),
         headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let entry = FileEntry {
         fid: "f".into(),
@@ -237,7 +244,7 @@ async fn bad_link_fails_gracefully() {
         2,
         StorageMode::Shared,
     );
-    for _ in 0..200 {
+    for _ in 0..600 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let st = *task.status.read();
         if st == TaskStatus::Failed {
@@ -332,6 +339,8 @@ async fn pause_stops_progress_and_resume_finishes() {
         size: size as i64,
         url,
         headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let entry = FileEntry {
         fid: "p".into(),
@@ -444,6 +453,8 @@ async fn falls_back_when_server_ignores_range() {
         size: size as i64,
         url,
         headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
     };
     let entry = FileEntry {
         fid: "n".into(),
@@ -477,5 +488,187 @@ async fn falls_back_when_server_ignores_range() {
     }
     assert_eq!(*task.status.read(), TaskStatus::Done);
     let written = tokio::fs::read(dest.join("norange.bin")).await.unwrap();
+    assert_eq!(written, data.as_ref().to_vec());
+}
+
+/// P0-2：把任务写进数据库后，新建引擎 restore 出来能继续下完
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restores_paused_task_from_db_and_resumes() {
+    use gezi_backend::engine::TaskSpec;
+    use gezi_backend::task_store::TaskRow;
+
+    let size = 512 * 1024 + 77;
+    let data = Arc::new((0..size).map(|i| (i % 89) as u8).collect::<Vec<_>>());
+    let url = spawn_mock_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let dest_dir = tmp.path().join("restored");
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let dest_path = dest_dir.join("restored.bin");
+
+    let link = DownloadLink {
+        fid: "r".into(),
+        name: "restored.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
+    };
+    let entry = FileEntry {
+        fid: "r".into(),
+        name: "restored.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let spec = TaskSpec {
+        files: vec![entry],
+        links: vec![link],
+        account_id: "acc".into(),
+        share: ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        conns: 4,
+        storage: StorageMode::Shared,
+        name: "restored.bin".into(),
+        dest_dir: dest_dir.display().to_string(),
+        dest_path: dest_path.display().to_string(),
+    };
+    // 先造一行"上次没下完"的记录
+    db.upsert_task(&TaskRow {
+        id: "restore-1".into(),
+        uid: 0,
+        pan: "quark".into(),
+        name: "restored.bin".into(),
+        dest_dir: dest_dir.display().to_string(),
+        spec: serde_json::to_string(&spec).unwrap(),
+        status: "paused".into(),
+        total: size as i64,
+        done: 0,
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+
+    // 新引擎（模拟进程重启）
+    let engine = Arc::new(Engine::new(cfg, db.clone(), reqwest::Client::new(), cipher, 8));
+    engine.set_retry_delay(0);
+    assert_eq!(engine.restore(), 1);
+    let task = engine.get("restore-1").expect("恢复后应有任务");
+    assert_eq!(*task.status.read(), TaskStatus::Paused);
+
+    engine.resume(&task);
+    let mut done = false;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match *task.status.read() {
+            TaskStatus::Done => {
+                done = true;
+                break;
+            }
+            TaskStatus::Failed => panic!("恢复任务失败: {}", task.error.read()),
+            _ => {}
+        }
+    }
+    assert!(done, "恢复任务没有完成");
+    let written = tokio::fs::read(&dest_path).await.unwrap();
+    assert_eq!(written, data.as_ref().to_vec());
+}
+
+/// P0-4：前一轮彻底失败后，按重试轮次自动再来一次
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_retries_after_failure() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let size = 256 * 1024;
+    let data = Arc::new((0..size).map(|i| (i % 77) as u8).collect::<Vec<_>>());
+    // 前 8 次请求失败（超过分片内部 MAX_RETRY=6），之后成功
+    let hits = Arc::new(AtomicU32::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let data2 = data.clone();
+    let hits2 = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { continue };
+            let data = data2.clone();
+            let n = hits2.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if n < 8 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len(),
+                    data.len() - 1,
+                    data.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&data).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    let url = format!("http://{addr}/retry.bin");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+    engine.set_retry_delay(0);
+
+    let link = DownloadLink {
+        fid: "x".into(),
+        name: "retry.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
+    };
+    let entry = FileEntry {
+        fid: "x".into(),
+        name: "retry.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let dest = tmp.path().join("retryout");
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "retry.bin".into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        2,
+        StorageMode::Shared,
+    );
+    let mut ok = false;
+    for _ in 0..600 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        match *task.status.read() {
+            TaskStatus::Done => {
+                ok = true;
+                break;
+            }
+            TaskStatus::Failed => panic!("自动重试后仍失败: {}", task.error.read()),
+            _ => {}
+        }
+    }
+    assert!(ok, "自动重试没有生效");
+    let written = tokio::fs::read(dest.join("retry.bin")).await.unwrap();
     assert_eq!(written, data.as_ref().to_vec());
 }

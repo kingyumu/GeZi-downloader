@@ -10,13 +10,82 @@ const PAGE_SIZE: u32 = 50;
 
 pub struct QuarkUc {
     pan: PanKind,
-    cookie: String,
+    /// 会自动续期的 Cookie（__puus 过期时用 config 接口换新的）
+    cookie: parking_lot::Mutex<String>,
     http: reqwest::Client,
 }
 
 impl QuarkUc {
     pub fn new(pan: PanKind, cookie: String, http: reqwest::Client) -> Self {
-        Self { pan, cookie, http }
+        Self {
+            pan,
+            cookie: parking_lot::Mutex::new(cookie),
+            http,
+        }
+    }
+
+    pub fn cookie_string(&self) -> String {
+        self.cookie.lock().clone()
+    }
+
+    /// 用 config 接口刷新 `__puus`（服务端在 Set-Cookie 里下发新值）。
+    /// 返回是否真的拿到了新 Cookie。
+    pub async fn refresh_cookie(&self) -> AppResult<bool> {
+        let p = self.profile();
+        let url = match self.pan {
+            PanKind::Uc => format!("{}/1/clouddrive/config?pr=UCBrowser&fr=pc", p.api_base),
+            _ => format!("{}/1/clouddrive/config?pr=ucpro&fr=pc", p.api_base),
+        };
+        let current = self.cookie_string();
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", p.api_ua)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Referer", p.referer)
+            .header("Origin", p.origin)
+            .header("Cookie", &current)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+
+        let mut new_puus: Option<String> = None;
+        for value in resp.headers().get_all("set-cookie").iter() {
+            let Ok(text) = value.to_str() else { continue };
+            for part in text.split(';') {
+                let part = part.trim();
+                if let Some(v) = part.strip_prefix("__puus=") {
+                    if !v.is_empty() {
+                        new_puus = Some(v.to_string());
+                    }
+                }
+            }
+        }
+        let Some(new_value) = new_puus else {
+            return Ok(false);
+        };
+
+        // 合并进现有 Cookie 串（同名覆盖）
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for item in current.split(';') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let (k, v) = item.split_once('=').unwrap_or((item, ""));
+            if k == "__puus" {
+                continue;
+            }
+            pairs.push((k.to_string(), v.to_string()));
+        }
+        pairs.push(("__puus".to_string(), new_value));
+        let merged = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        *self.cookie.lock() = merged;
+        Ok(true)
     }
 
     fn profile(&self) -> crate::pan::Profile {
@@ -48,7 +117,7 @@ impl QuarkUc {
                 "Sec-Fetch-Site",
                 if same_origin { "same-origin" } else { "same-site" },
             )
-            .header("Cookie", &self.cookie)
+            .header("Cookie", self.cookie_string())
             .timeout(Duration::from_secs(30));
         if !web_domain {
             if let Some(ch) = p.sec_ch_ua {
@@ -94,45 +163,59 @@ impl QuarkUc {
     }
 
     async fn get_json(&self, url: &str, ctx: &str) -> AppResult<Value> {
-        let resp = self.req(reqwest::Method::GET, url).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 401 {
-            return Err(AppError::Unauthorized(format!(
-                "{ctx}：登录态已失效，请到「账号」页重新导入 Cookie"
-            )));
+        let mut refreshed = false;
+        loop {
+            let resp = self.req(reqwest::Method::GET, url).send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if status.as_u16() == 401 {
+                if !refreshed && self.refresh_cookie().await.unwrap_or(false) {
+                    refreshed = true;
+                    continue;
+                }
+                return Err(AppError::Unauthorized(format!(
+                    "{ctx}：登录态已失效，请到「账号」页重新导入 Cookie"
+                )));
+            }
+            let v: Value = serde_json::from_str(&text).map_err(|e| {
+                AppError::upstream(format!(
+                    "{ctx}：返回内容无法解析（HTTP {status}，{e}）：{}",
+                    text.chars().take(120).collect::<String>()
+                ))
+            })?;
+            check_body(&v, ctx)?;
+            return Ok(v);
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| {
-            AppError::upstream(format!(
-                "{ctx}：返回内容无法解析（HTTP {status}，{e}）：{}",
-                text.chars().take(120).collect::<String>()
-            ))
-        })?;
-        check_body(&v, ctx)?;
-        Ok(v)
     }
 
     async fn post_json(&self, url: &str, body: Value, ctx: &str) -> AppResult<Value> {
-        let resp = self
-            .req(reqwest::Method::POST, url)
-            .json(&body)
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 401 {
-            return Err(AppError::Unauthorized(format!(
-                "{ctx}：登录态已失效，请到「账号」页重新导入 Cookie"
-            )));
+        let mut refreshed = false;
+        loop {
+            let resp = self
+                .req(reqwest::Method::POST, url)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if status.as_u16() == 401 {
+                if !refreshed && self.refresh_cookie().await.unwrap_or(false) {
+                    refreshed = true;
+                    continue;
+                }
+                return Err(AppError::Unauthorized(format!(
+                    "{ctx}：登录态已失效，请到「账号」页重新导入 Cookie"
+                )));
+            }
+            let v: Value = serde_json::from_str(&text).map_err(|e| {
+                AppError::upstream(format!(
+                    "{ctx}：返回内容无法解析（HTTP {status}，{e}）：{}",
+                    text.chars().take(120).collect::<String>()
+                ))
+            })?;
+            check_body(&v, ctx)?;
+            return Ok(v);
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| {
-            AppError::upstream(format!(
-                "{ctx}：返回内容无法解析（HTTP {status}，{e}）：{}",
-                text.chars().take(120).collect::<String>()
-            ))
-        })?;
-        check_body(&v, ctx)?;
-        Ok(v)
     }
 
     pub async fn account_info(&self) -> AppResult<AccountInfo> {
@@ -310,7 +393,7 @@ impl QuarkUc {
             });
             match self.post_json(&url, body, "获取分享直链").await {
                 Ok(v) => {
-                    let links = parse_links(&v, self.pan, &self.cookie);
+                    let links = parse_links(&v, self.pan, &self.cookie_string());
                     if !links.is_empty() {
                         return Ok(links);
                     }
@@ -401,6 +484,10 @@ fn parse_links(v: &Value, pan: PanKind, cookie: &str) -> Vec<DownloadLink> {
                 size: i64_at(it, &["size"]),
                 url: url.to_string(),
                 headers,
+                // 实测：夸克 /file/download 返回的 md5/sha1 不是文件明文哈希
+                // （同一份正确文件算 448d…，接口字段是 c3b4…），不能拿来判失败。
+                md5: String::new(),
+                sha1: String::new(),
             })
         })
         .collect()

@@ -176,6 +176,10 @@ pub struct DownloadLink {
     /// 下载时必须带的头（与取链身份一致）
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub md5: String,
+    #[serde(default)]
+    pub sha1: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

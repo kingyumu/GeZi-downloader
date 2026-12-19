@@ -89,6 +89,11 @@ async fn main() -> anyhow::Result<()> {
         256,
     ));
 
+    let restored = engine.restore();
+    if restored > 0 {
+        tracing::info!("恢复了 {restored} 个未完成任务（已暂停，等待用户继续）");
+    }
+
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         db,

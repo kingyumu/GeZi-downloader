@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 const MIN_CHUNK: u64 = 1 << 20; // 1 MiB
-const MAX_CHUNK: u64 = 8 << 20; // 8 MiB
+const MAX_CHUNK: u64 = 16 << 20; // 16 MiB
 const MAX_RETRY: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,25 @@ pub struct TaskHandle {
     /// 用于直链过期后重新取链
     pub refresher: RwLock<Option<Arc<LinkRefresher>>>,
     pub links: RwLock<Vec<DownloadLink>>,
+    /// 持久化用的任务描述（重启恢复）
+    pub spec: RwLock<Option<TaskSpec>>,
+    pub started: AtomicBool,
+    /// 从数据库恢复的任务：第一次开跑前必须先换链
+    pub needs_refresh: AtomicBool,
+    pub retry_rounds: AtomicU32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TaskSpec {
+    pub files: Vec<crate::pan::FileEntry>,
+    pub links: Vec<DownloadLink>,
+    pub account_id: String,
+    pub share: crate::pan::ShareRef,
+    pub conns: usize,
+    pub storage: StorageMode,
+    pub name: String,
+    pub dest_dir: String,
+    pub dest_path: String,
 }
 
 pub struct LinkRefresher {
@@ -184,6 +203,10 @@ pub struct Engine {
     /// 同时处于下载态的任务数上限（其余排队），避免一次勾 63 个文件就起 63 个任务
     task_slots: Arc<tokio::sync::Semaphore>,
     pub max_global: usize,
+    /// 全局限速（字节/秒，0 = 不限制）
+    rate_limit: AtomicU64,
+    rate_state: parking_lot::Mutex<(std::time::Instant, u64)>,
+    retry_delay_secs: AtomicU64,
     tasks: Arc<dashmap::DashMap<String, Arc<TaskHandle>>>,
     pub user_concurrency: usize,
 }
@@ -214,8 +237,53 @@ impl Engine {
             global_sem: Arc::new(tokio::sync::Semaphore::new(max_global)),
             task_slots: Arc::new(tokio::sync::Semaphore::new(max_tasks)),
             max_global,
+            rate_limit: AtomicU64::new(0),
+            rate_state: parking_lot::Mutex::new((std::time::Instant::now(), 0)),
+            retry_delay_secs: AtomicU64::new(
+                std::env::var("GEZI_RETRY_DELAY_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(180),
+            ),
             tasks: Arc::new(dashmap::DashMap::new()),
             user_concurrency: max_conns,
+        }
+    }
+
+    /// 测试用：改自动重试间隔
+    pub fn set_retry_delay(&self, secs: u64) {
+        self.retry_delay_secs.store(secs, Ordering::Relaxed);
+    }
+
+    pub fn set_rate_limit(&self, bytes_per_sec: u64) {
+        self.rate_limit.store(bytes_per_sec, Ordering::Relaxed);
+    }
+
+    pub fn rate_limit(&self) -> u64 {
+        self.rate_limit.load(Ordering::Relaxed)
+    }
+
+    /// 简单匀速闸门：按 1 秒窗口统计，超出配额就睡够差值
+    async fn throttle(&self, bytes: u64) {
+        let limit = self.rate_limit.load(Ordering::Relaxed);
+        if limit == 0 || bytes == 0 {
+            return;
+        }
+        let wait = {
+            let mut st = self.rate_state.lock();
+            if st.0.elapsed() >= Duration::from_secs(1) {
+                *st = (std::time::Instant::now(), 0);
+            }
+            st.1 += bytes;
+            if st.1 > limit {
+                let over = st.1 - limit;
+                Some(Duration::from_secs_f64(over as f64 / limit as f64))
+            } else {
+                None
+            }
+        };
+        if let Some(d) = wait {
+            tokio::time::sleep(d.min(Duration::from_secs(2))).await;
         }
     }
 
@@ -256,14 +324,6 @@ impl Engine {
         let id = uuid::Uuid::new_v4().to_string();
         let safe_name = sanitize_filename(&name);
         let dest_path = unique_path(&dest_dir, &safe_name);
-        let temp_path = dest_path.with_extension(format!(
-            "{}.gezi-part",
-            dest_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-        ));
-        let parts_path = dest_path.with_extension("gezi.parts");
         let total: u64 = links
             .iter()
             .map(|l| l.size.max(0) as u64)
@@ -272,14 +332,25 @@ impl Engine {
             .max(entries.iter().map(|e| e.size.max(0) as u64).max().unwrap_or(0));
         let conns = conns.clamp(1, 128);
 
+        let spec = TaskSpec {
+            files: entries.clone(),
+            links: links.clone(),
+            account_id,
+            share,
+            conns,
+            storage,
+            name: safe_name.clone(),
+            dest_dir: dest_dir.display().to_string(),
+            dest_path: dest_path.display().to_string(),
+        };
         let handle = Arc::new(TaskHandle {
             id: id.clone(),
             uid,
             pan,
             name: safe_name,
             dest_path: dest_path.clone(),
-            temp_path,
-            parts_path,
+            temp_path: temp_path_for(&dest_path),
+            parts_path: parts_path_for(&dest_path),
             total: AtomicU64::new(total),
             done: AtomicU64::new(0),
             status: RwLock::new(TaskStatus::Queued),
@@ -294,34 +365,186 @@ impl Engine {
             cancel: CancellationToken::new(),
             paused: AtomicBool::new(false),
             refresher: RwLock::new(Some(Arc::new(LinkRefresher {
-                account_id,
-                share,
-                entries,
+                account_id: spec.account_id.clone(),
+                share: spec.share.clone(),
+                entries: spec.files.clone(),
             }))),
             links: RwLock::new(links),
+            spec: RwLock::new(Some(spec)),
+            started: AtomicBool::new(false),
+            needs_refresh: AtomicBool::new(false),
+            retry_rounds: AtomicU32::new(0),
         });
 
         self.tasks.insert(id, handle.clone());
-        let engine = self.clone();
-        let h = handle.clone();
-        tokio::spawn(async move {
-            if let Err(e) = engine.run(h.clone()).await {
-                let mut st = h.status.write();
-                if *st != TaskStatus::Canceled {
-                    *st = TaskStatus::Failed;
-                    *h.error.write() = format!("{e}");
-                }
-                h.finished_at.store(now(), Ordering::Relaxed);
-                tracing::warn!("任务 {} 失败: {e}", h.id);
-            }
-        });
+        self.persist(&handle);
+        self.start(handle.clone());
         handle
+    }
+
+    /// 启动执行；已启动则忽略（恢复任务的「继续」也走这里）
+    fn start(self: &Arc<Self>, task: Arc<TaskHandle>) {
+        if task.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let delay = engine.retry_delay_secs.load(Ordering::Relaxed);
+            loop {
+                let res = engine.clone().run(task.clone()).await;
+                match res {
+                    Ok(()) => {
+                        if *task.status.read() == TaskStatus::Done {
+                            let _ = engine.db.delete_task_row(&task.id);
+                        }
+                        engine.persist(&task);
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        if task.cancel.is_cancelled() {
+                            break;
+                        }
+                        let round = task.retry_rounds.fetch_add(1, Ordering::SeqCst) + 1;
+                        if !is_fatal_error(&msg) && round <= 2 {
+                            *task.status.write() = TaskStatus::Queued;
+                            *task.error.write() =
+                                format!("{msg}（{delay} 秒后自动重试 {round}/2）");
+                            engine.persist(&task);
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                            if task.cancel.is_cancelled() {
+                                break;
+                            }
+                            continue;
+                        }
+                        *task.status.write() = TaskStatus::Failed;
+                        *task.error.write() = msg.clone();
+                        task.finished_at.store(now(), Ordering::Relaxed);
+                        tracing::warn!("任务 {} 失败: {msg}", task.id);
+                        engine.persist(&task);
+                        break;
+                    }
+                }
+            }
+            task.started.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 把任务当前状态写进数据库（终态不写）
+    pub fn persist(&self, task: &TaskHandle) {
+        let Some(spec) = task.spec.read().clone() else {
+            return;
+        };
+        let status = *task.status.read();
+        if matches!(status, TaskStatus::Done | TaskStatus::Canceled) {
+            let _ = self.db.delete_task_row(&task.id);
+            return;
+        }
+        let row = crate::task_store::TaskRow {
+            id: task.id.clone(),
+            uid: task.uid,
+            pan: task.pan.as_str().to_string(),
+            name: task.name.clone(),
+            dest_dir: spec.dest_dir.clone(),
+            spec: serde_json::to_string(&spec).unwrap_or_default(),
+            status: status.as_str().to_string(),
+            total: task.total.load(Ordering::Relaxed) as i64,
+            done: task.done.load(Ordering::Relaxed) as i64,
+            created_at: task.created_at,
+            updated_at: now(),
+        };
+        let _ = self.db.upsert_task(&row);
+    }
+
+    /// 进程启动时恢复未完成任务为「已暂停」，由用户点继续
+    pub fn restore(self: &Arc<Self>) -> usize {
+        let rows = match self.db.list_restorable_tasks() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("读取待恢复任务失败: {e}");
+                return 0;
+            }
+        };
+        let mut count = 0;
+        for row in rows {
+            let Ok(spec) = serde_json::from_str::<TaskSpec>(&row.spec) else {
+                let _ = self.db.delete_task_row(&row.id);
+                continue;
+            };
+            let pan = crate::pan::PanKind::from_str(&row.pan).unwrap_or(crate::pan::PanKind::Quark);
+            let dest_path = PathBuf::from(&spec.dest_path);
+            let handle = Arc::new(TaskHandle {
+                id: row.id.clone(),
+                uid: row.uid,
+                pan,
+                name: row.name.clone(),
+                temp_path: temp_path_for(&dest_path),
+                parts_path: parts_path_for(&dest_path),
+                dest_path,
+                total: AtomicU64::new(row.total.max(0) as u64),
+                done: AtomicU64::new(row.done.max(0) as u64),
+                status: RwLock::new(TaskStatus::Paused),
+                error: RwLock::new(String::new()),
+                speed: AtomicU64::new(0),
+                created_at: row.created_at,
+                finished_at: AtomicI64::new(0),
+                conns: spec.conns,
+                storage: spec.storage,
+                chunks_total: AtomicU32::new(0),
+                chunks_done: AtomicU32::new(0),
+                cancel: CancellationToken::new(),
+                paused: AtomicBool::new(true),
+                refresher: RwLock::new(Some(Arc::new(LinkRefresher {
+                    account_id: spec.account_id.clone(),
+                    share: spec.share.clone(),
+                    entries: spec.files.clone(),
+                }))),
+                links: RwLock::new(spec.links.clone()),
+                spec: RwLock::new(Some(spec)),
+                started: AtomicBool::new(false),
+                needs_refresh: AtomicBool::new(true),
+                retry_rounds: AtomicU32::new(0),
+            });
+            self.tasks.insert(row.id, handle);
+            count += 1;
+        }
+        count
+    }
+
+    /// 继续任务（必要时重新拉起重试循环）
+    pub fn resume(self: &Arc<Self>, task: &Arc<TaskHandle>) {
+        task.paused.store(false, Ordering::SeqCst);
+        *task.status.write() = TaskStatus::Running;
+        self.persist(task);
+        if !task.started.load(Ordering::SeqCst) {
+            self.start(task.clone());
+        }
     }
 
     async fn run(self: Arc<Self>, task: Arc<TaskHandle>) -> anyhow::Result<()> {
         // 排队：拿不到任务槽位时保持 Queued，进度为 0，前端会显示「排队中」
         let _slot = self.task_slots.clone().acquire_owned().await?;
+        while task.paused.load(Ordering::Relaxed) {
+            if task.cancel.is_cancelled() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if task.cancel.is_cancelled() {
+            return Ok(());
+        }
         *task.status.write() = TaskStatus::Running;
+        self.persist(&task);
+        // 从数据库恢复的任务：直链早就过期了，开跑前先换一次
+        if task.needs_refresh.swap(false, Ordering::SeqCst) {
+            // 换链失败时如果手里还有旧链接，先试旧的；完全没有才判失败
+            if let Err(e) = self.refresh_links(&task).await {
+                if task.links.read().is_empty() {
+                    return Err(e);
+                }
+                tracing::warn!("任务 {} 换链失败，改用已有链接: {e}", task.id);
+            }
+        }
         let link = task
             .links
             .read()
@@ -343,11 +566,10 @@ impl Engine {
         // 探测服务端是否真的支持 Range：不支持时只能单连接顺序下，
         // 否则每个分片都拿到整份文件（原桌面端也有这条降级路径）。
         let range_ok = probe_range(&self.http, &link).await;
-        let conns = if task.storage == StorageMode::Sequential || !range_ok {
-            1
-        } else {
-            task.conns
-        };
+        // 顺序写也走多连接：每个分片先落自己的 part 文件，下完按顺序合并。
+        // 这样机械盘拿到的是「大量顺序写 + 一次性合并」，而不是单连接龟速。
+        let sequential_parts = task.storage == StorageMode::Sequential && range_ok;
+        let conns = if !range_ok { 1 } else { task.conns };
         if !range_ok {
             *task.status.write() = TaskStatus::Running;
             tracing::info!("任务 {} 的服务端不支持 Range，降级为单连接顺序下载", task.id);
@@ -369,6 +591,10 @@ impl Engine {
                 done: vec![],
             });
         parts.done.sort_by_key(|r| r.0);
+        // 重跑（自动重试 / 重启恢复）时进度必须以 parts 为准，
+        // 否则会把上次已算过的字节再加一遍（实测出现过 3394/1697）。
+        task.done.store(0, Ordering::Relaxed);
+        task.chunks_done.store(0, Ordering::Relaxed);
         for (s, e) in &parts.done {
             task.chunks_done.fetch_add(1, Ordering::Relaxed);
             task.done.fetch_add(e - s, Ordering::Relaxed);
@@ -377,14 +603,29 @@ impl Engine {
         if let Some(parent) = task.dest_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&task.temp_path)?;
-        file.set_len(total)?;
-        let file = Arc::new(file);
+        let file = if sequential_parts {
+            // 状态文件里记录过的分片要保留；没下完的清掉重来
+            for i in 0..nchunks {
+                let p = part_path(&task.temp_path, i);
+                let start = i * chunk;
+                let end = (start + chunk).min(total);
+                let covered = parts.done.iter().any(|(s, e)| *s <= start && end <= *e);
+                if !covered {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+            let _ = std::fs::File::create(&task.temp_path)?;
+            None
+        } else {
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&task.temp_path)?;
+            f.set_len(total)?;
+            Some(Arc::new(f))
+        };
 
         // 4. 分片并发下载
         let mut pending: Vec<(u64, u64)> = Vec::new();
@@ -407,6 +648,11 @@ impl Engine {
         for (start, end) in pending {
             let task = task.clone();
             let file = file.clone();
+            let part = if sequential_parts {
+                Some(part_path(&task.temp_path, start / chunk))
+            } else {
+                None
+            };
             let engine = self.clone();
             let progress = progress.clone();
             let sem = sem.clone();
@@ -425,7 +671,7 @@ impl Engine {
                     .await
                     .map_err(|_| anyhow::anyhow!("任务连接配额已关闭"))?;
                 engine
-                    .download_chunk(task, file, start, end, progress)
+                    .download_chunk(task, file, part, start, end, progress)
                     .await
             }));
         }
@@ -441,7 +687,10 @@ impl Engine {
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {
                             let cur = task.done.load(Ordering::Relaxed);
-                            task.speed.store(cur.saturating_sub(last), Ordering::Relaxed);
+                            let inst = cur.saturating_sub(last);
+                            // 3 秒滑动平均，避免速度数字乱跳
+                            let prev = task.speed.load(Ordering::Relaxed);
+                            task.speed.store((prev * 3 + inst) / 4, Ordering::Relaxed);
                             last = cur;
                         }
                     }
@@ -468,9 +717,24 @@ impl Engine {
             );
         }
 
-        // 5. 收尾：fsync + 改名 + 历史
-        file.sync_all()?;
+        // 5. 收尾：合并（顺序写）/ fsync + 改名 + 历史
+        if sequential_parts {
+            let temp = task.temp_path.clone();
+            let nchunks_u = nchunks;
+            let chunk_u = chunk;
+            let total_u = total;
+            tokio::task::spawn_blocking(move || merge_parts(&temp, total_u, nchunks_u, chunk_u))
+                .await??;
+        } else if let Some(f) = &file {
+            f.sync_all()?;
+        }
         drop(file);
+        if !link.md5.is_empty() || !link.sha1.is_empty() {
+            let path = task.temp_path.clone();
+            let md5 = link.md5.clone();
+            let sha1 = link.sha1.clone();
+            tokio::task::spawn_blocking(move || verify_hash(&path, &md5, &sha1)).await??;
+        }
         tokio::fs::rename(&task.temp_path, &task.dest_path).await?;
         let _ = tokio::fs::remove_file(&task.parts_path).await;
         *task.status.write() = TaskStatus::Done;
@@ -489,17 +753,33 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_chunk(
         self: Arc<Self>,
         task: Arc<TaskHandle>,
-        file: Arc<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
+        part: Option<PathBuf>,
         start: u64,
         end: u64,
         progress: Arc<ProgressCtx>,
     ) -> anyhow::Result<()> {
         use std::os::unix::fs::FileExt;
+        // 顺序写模式：先落自己的 part 文件，最后按顺序合并
+        let part_file = match &part {
+            Some(p) => Some(
+                OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(p)?,
+            ),
+            None => None,
+        };
         let mut offset = start;
+        let mut counted: u64 = 0; // 本分片已计入 done 的字节（重试时回退）
         let mut attempts = 0u32;
+
         while offset < end {
             if task.cancel.is_cancelled() {
                 return Ok(());
@@ -527,7 +807,6 @@ impl Engine {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if status == 200 && offset > 0 {
-                        // 服务端不支持 Range：退化为单连接从 0 下载
                         anyhow::bail!("服务端不支持断点续传（Range）");
                     }
                     if !(status == 200 || status == 206) {
@@ -535,7 +814,6 @@ impl Engine {
                         // 412 是夸克/UC CDN 的「身份或凭证不一致」，通常意味着
                         // Cookie / 直链过期，换链后重试。
                         if status == 403 || status == 410 || status == 404 || status == 412 {
-                            // 直链过期：换链后立刻重试
                             self.refresh_links(&task).await?;
                         }
                         if attempts >= MAX_RETRY {
@@ -544,6 +822,12 @@ impl Engine {
                         tokio::time::sleep(Duration::from_millis(300 * attempts as u64)).await;
                         continue;
                     }
+
+                    // 慢连接看门狗：3 秒内几乎没有进展就换一条连接重试
+                    let mut last_check = std::time::Instant::now();
+                    let mut bytes_since = 0u64;
+                    let mut watchdog_hit = false;
+
                     let mut stream = resp.bytes_stream();
                     let mut ok = true;
                     while let Some(item) = stream.next().await {
@@ -560,16 +844,31 @@ impl Engine {
                                 if buf.is_empty() {
                                     continue;
                                 }
-                                if offset + buf.len() as u64 > end {
-                                    let take = (end - offset) as usize;
-                                    file.write_at(&buf[..take], offset)?;
-                                    offset = end;
-                                    task.done.fetch_add(take as u64, Ordering::Relaxed);
+                                let take = ((end - offset) as usize).min(buf.len());
+                                let chunk_bytes = &buf[..take];
+                                if let Some(f) = &file {
+                                    f.write_at(chunk_bytes, offset)?;
+                                } else if let Some(pf) = &part_file {
+                                    pf.write_at(chunk_bytes, offset - start)?;
+                                }
+                                offset += take as u64;
+                                bytes_since += take as u64;
+                                counted += take as u64;
+                                task.done.fetch_add(take as u64, Ordering::Relaxed);
+                                self.throttle(take as u64).await;
+
+                                if last_check.elapsed() >= Duration::from_secs(3) {
+                                    if bytes_since < 12 * 1024 {
+                                        watchdog_hit = true;
+                                        ok = false;
+                                        break;
+                                    }
+                                    last_check = std::time::Instant::now();
+                                    bytes_since = 0;
+                                }
+                                if offset >= end {
                                     break;
                                 }
-                                file.write_at(&buf, offset)?;
-                                offset += buf.len() as u64;
-                                task.done.fetch_add(buf.len() as u64, Ordering::Relaxed);
                             }
                             Err(_) => {
                                 ok = false;
@@ -582,8 +881,20 @@ impl Engine {
                     }
                     if !ok {
                         attempts += 1;
+                        // 顺序写的 part 文件从本分片开头重来（计数同步回退）
+                        if let Some(pf) = &part_file {
+                            pf.set_len(0)?;
+                            task.done.fetch_sub(counted.min(task.done.load(Ordering::Relaxed)), Ordering::Relaxed);
+                            counted = 0;
+                            offset = start;
+                        }
                         if attempts >= MAX_RETRY {
-                            anyhow::bail!("分片 {}..{} 读取中断", start, end);
+                            anyhow::bail!(
+                                "分片 {}..{} 读取中断{}",
+                                start,
+                                end,
+                                if watchdog_hit { "（慢连接已放弃）" } else { "" }
+                            );
                         }
                         tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
                     }
@@ -618,6 +929,8 @@ impl Engine {
                 size: 0,
                 url: String::new(),
                 headers: vec![],
+                md5: String::new(),
+                sha1: String::new(),
             })
     }
 
@@ -634,17 +947,17 @@ impl Engine {
         let cred: crate::pan::Credential =
             serde_json::from_str(&self.db_cipher().decrypt(&acc.credential)?)?;
         let mut client = PanClient::new(task.pan, cred, self.http.clone()).await?;
+        // 先续期 __puus（直链过期常常是 Cookie 也过期了）
+        let _ = client.refresh_web_cookie().await;
         let mut share = r.share.clone();
         let links = client.download_links(&mut share, &r.entries).await?;
         // 阿里会轮换 refresh_token：换链顺带拿到的新凭证必须回写
         if let Some(updated) = client.updated_credential() {
-            if !updated.refresh_token.is_empty() {
-                let mut row = acc;
-                if let Ok(enc) = self.cipher.encrypt(&serde_json::to_string(&updated)?) {
-                    row.credential = enc;
-                    row.updated_at = now();
-                    let _ = self.db.upsert_account(task.uid, &row);
-                }
+            let mut row = acc;
+            if let Ok(enc) = self.cipher.encrypt(&serde_json::to_string(&updated)?) {
+                row.credential = enc;
+                row.updated_at = now();
+                let _ = self.db.upsert_account(task.uid, &row);
             }
         }
         if links.is_empty() {
@@ -766,4 +1079,139 @@ async fn probe_size(http: &reqwest::Client, link: &DownloadLink) -> Option<u64> 
     let resp = req.send().await.ok()?;
     let cr = resp.headers().get("content-range")?.to_str().ok()?;
     cr.rsplit('/').next()?.parse::<u64>().ok()
+}
+
+fn temp_path_for(dest: &Path) -> PathBuf {
+    dest.with_extension(format!(
+        "{}.gezi-part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("")
+    ))
+}
+
+fn parts_path_for(dest: &Path) -> PathBuf {
+    dest.with_extension("gezi.parts")
+}
+
+/// 这些错误重试也没用（等再久也不会自己变好）
+fn is_fatal_error(msg: &str) -> bool {
+    ["磁盘", "空间不足", "不存在", "没有可用的下载地址"]
+        .iter()
+        .any(|k| msg.contains(k))
+}
+
+fn part_path(temp: &Path, index: u64) -> PathBuf {
+    let ext = temp.extension().and_then(|e| e.to_str()).unwrap_or("part");
+    temp.with_extension(format!("{ext}.part{index}"))
+}
+
+/// 顺序写模式：把分片文件按顺序拼成目标文件
+fn merge_parts(temp: &Path, total: u64, nchunks: u64, _chunk: u64) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let out = std::fs::File::create(temp)?;
+    let mut out = std::io::BufWriter::new(out);
+    let mut written = 0u64;
+    for i in 0..nchunks {
+        let p = part_path(temp, i);
+        let mut f = std::fs::File::open(&p)
+            .map_err(|e| anyhow::anyhow!("缺少分片文件 {}: {e}", p.display()))?;
+        let mut buf = vec![0u8; 1024 * 256];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            written += n as u64;
+        }
+    }
+    out.flush()?;
+    if written != total {
+        anyhow::bail!("合并后长度不一致：{written}/{total}");
+    }
+    drop(out);
+    for i in 0..nchunks {
+        let _ = std::fs::remove_file(part_path(temp, i));
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_hash(path: &Path, md5_expect: &str, sha1_expect: &str) -> anyhow::Result<()> {
+    use sha1::Digest;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    if !sha1_expect.is_empty() {
+        let mut h = sha1::Sha1::new();
+        f = std::fs::File::open(path)?;
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let got = hex_lower(&h.finalize());
+        if !got.eq_ignore_ascii_case(sha1_expect) {
+            anyhow::bail!("SHA1 校验失败（期望 {sha1_expect}，实际 {got}）");
+        }
+        return Ok(());
+    }
+    if !md5_expect.is_empty() {
+        let mut h = md5::Md5::new();
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let got = hex_lower(&h.finalize());
+        if !got.eq_ignore_ascii_case(md5_expect) {
+            anyhow::bail!("MD5 校验失败（期望 {md5_expect}，实际 {got}）");
+        }
+    }
+    Ok(())
+}
+
+/// 目标目录所在磁盘是否机械盘（机械盘 → 建议顺序写）
+pub fn detect_storage_mode(dir: &Path) -> StorageMode {
+    let target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let mp = parts[1].replace("\\040", " ");
+        if target.to_string_lossy().starts_with(&mp)
+            && best.as_ref().map(|(l, _)| mp.len() > *l).unwrap_or(true)
+        {
+            best = Some((mp.len(), parts[0].to_string()));
+        }
+    }
+    let Some((_, dev)) = best else {
+        return StorageMode::Shared;
+    };
+    let base = dev.rsplit('/').next().unwrap_or("").to_string();
+    let disk = if base.starts_with("dm-") || base.starts_with("loop") || base.starts_with("md") {
+        base.clone()
+    } else if base.starts_with("nvme") {
+        base.split('p').next().unwrap_or(&base).to_string()
+    } else if base.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        base.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()
+    } else {
+        base
+    };
+    let rotational = std::fs::read_to_string(format!("/sys/block/{disk}/queue/rotational"))
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    if rotational {
+        StorageMode::Sequential
+    } else {
+        StorageMode::Shared
+    }
 }

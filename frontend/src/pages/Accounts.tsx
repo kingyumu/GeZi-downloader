@@ -3,6 +3,8 @@ import {
   DeleteOutlined,
   KeyOutlined,
   PlusOutlined,
+  StarFilled,
+  StarOutlined,
   SafetyCertificateOutlined,
   UserOutlined,
 } from '@ant-design/icons'
@@ -26,7 +28,7 @@ import {
   Tooltip,
   Typography,
 } from 'antd'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import type { Account, PanKind } from '../types'
 import { panMeta, timeAgo } from '../util'
@@ -47,6 +49,14 @@ export default function Accounts({ accounts, onChanged }: Props) {
   const [accessToken, setAccessToken] = useState('')
   const [name, setName] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [defaults, setDefaults] = useState<Record<string, string>>({})
+
+  useEffect(() => {
+    void api
+      .settings()
+      .then((s) => setDefaults(s.default_accounts || {}))
+      .catch(() => {})
+  }, [])
 
   const grouped = useMemo(() => {
     const m: Record<string, Account[]> = { quark: [], uc: [], aliyun: [] }
@@ -195,12 +205,39 @@ export default function Accounts({ accounts, onChanged }: Props) {
                               {a.name || '未命名账号'}
                             </Typography.Text>
                             <CheckCircleTwoTone twoToneColor="#12B76A" />
+                            {defaults[a.pan] === a.id && (
+                              <Tag color="blue" style={{ borderRadius: 20, marginInlineEnd: 0 }}>
+                                默认
+                              </Tag>
+                            )}
                           </div>
                           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                             更新于 {timeAgo(a.updated_at)}
                           </Typography.Text>
                         </div>
                         <Space size={0}>
+                          <Tooltip title={defaults[a.pan] === a.id ? '已是默认账号' : '设为默认账号'}>
+                            <Button
+                              type="text"
+                              size="small"
+                              icon={
+                                defaults[a.pan] === a.id ? (
+                                  <StarFilled style={{ color: '#F5B942' }} />
+                                ) : (
+                                  <StarOutlined />
+                                )
+                              }
+                              onClick={async () => {
+                                try {
+                                  await api.setDefaultAccount(a.id)
+                                  setDefaults((d) => ({ ...d, [a.pan]: a.id }))
+                                  message.success('已设为该网盘的默认账号')
+                                } catch (e) {
+                                  message.error((e as Error).message)
+                                }
+                              }}
+                            />
+                          </Tooltip>
                           <Tooltip title="校验登录态">
                             <Button
                               type="text"

@@ -27,6 +27,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/accounts", get(list_accounts).post(add_account))
         .route("/accounts/{id}", delete(delete_account))
         .route("/accounts/{id}/check", post(check_account))
+        .route("/accounts/{id}/default", post(set_default_account))
         // 分享
         .route("/shares/parse", post(parse_share))
         .route("/shares/{key}/entries", get(list_entries))
@@ -106,6 +107,12 @@ pub struct Settings {
     pub default_dir: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 每个网盘选用的账号 id（空/缺省 = 用最早添加的那个）
+    #[serde(default)]
+    pub default_accounts: HashMap<String, String>,
+    /// 全局限速（KB/s，0 = 不限）
+    #[serde(default)]
+    pub max_speed_kbps: u32,
 }
 
 fn default_conns() -> HashMap<String, usize> {
@@ -116,7 +123,7 @@ fn default_conns() -> HashMap<String, usize> {
     ])
 }
 fn default_storage() -> String {
-    "shared".into()
+    "auto".into()
 }
 fn default_theme() -> String {
     "auto".into()
@@ -129,6 +136,8 @@ impl Default for Settings {
             storage: default_storage(),
             default_dir: String::new(),
             theme: default_theme(),
+            default_accounts: HashMap::new(),
+            max_speed_kbps: 0,
         }
     }
 }
@@ -150,6 +159,7 @@ async fn save_settings(
     Json(s): Json<Settings>,
 ) -> AppResult<Json<Settings>> {
     st.db.save_settings(user.uid, &serde_json::to_string(&s)?)?;
+    st.engine.set_rate_limit(s.max_speed_kbps as u64 * 1024);
     Ok(Json(s))
 }
 
@@ -290,6 +300,22 @@ async fn check_account(
     Ok(Json(json!({ "ok": true, "name": info.name, "avatar": info.avatar })))
 }
 
+async fn set_default_account(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let acc = st
+        .db
+        .get_account(user.uid, &id)?
+        .ok_or_else(|| AppError::NotFound("账号不存在".into()))?;
+    let mut settings = load_settings(&st, user.uid)?;
+    settings.default_accounts.insert(acc.pan.clone(), id.clone());
+    st.db
+        .save_settings(user.uid, &serde_json::to_string(&settings)?)?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
 /// 取某网盘的一条可用账号，构造客户端
 async fn client_for(
     st: &AppState,
@@ -297,15 +323,22 @@ async fn client_for(
     pan: PanKind,
 ) -> AppResult<(PanClient, String)> {
     let accounts = st.db.list_accounts(uid)?;
-    let acc = accounts
+    let candidates: Vec<_> = accounts
         .into_iter()
-        .find(|a| a.pan == pan.as_str())
-        .ok_or_else(|| {
-            AppError::bad(format!(
-                "还没有添加{}账号，请先到「账号」页导入",
-                pan.label()
-            ))
-        })?;
+        .filter(|a| a.pan == pan.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return Err(AppError::bad(format!(
+            "还没有添加{}账号，请先到「账号」页导入",
+            pan.label()
+        )));
+    }
+    let preferred = load_settings(st, uid)
+        .ok()
+        .and_then(|s| s.default_accounts.get(pan.as_str()).cloned());
+    let acc = preferred
+        .and_then(|id| candidates.iter().find(|a| a.id == id).cloned())
+        .unwrap_or_else(|| candidates[0].clone());
     let cred: Credential = serde_json::from_str(&st.cipher.decrypt(&acc.credential)?)?;
     let client = PanClient::new(pan, cred, st.http.clone()).await?;
     Ok((client, acc.id))
@@ -392,6 +425,10 @@ async fn parse_share(
             created_at: std::time::Instant::now(),
         },
     );
+    let _ = st.db.prune_shares(2 * 3600);
+    let _ = st
+        .db
+        .save_share(&key, user.uid, &serde_json::to_string(&share)?);
     Ok(Json(ParseResult {
         share_key: key,
         pan,
@@ -434,15 +471,29 @@ async fn list_entries(
     Path(key): Path<String>,
     Query(q): Query<EntriesQuery>,
 ) -> AppResult<Json<EntriesResult>> {
-    let cached = st
-        .shares
-        .get(&key)
-        .ok_or_else(|| AppError::NotFound("分享会话已过期，请重新解析链接".into()))?;
-    if cached.uid != user.uid {
-        return Err(AppError::NotFound("分享会话不存在".into()));
-    }
-    let mut share = cached.share.clone();
-    drop(cached);
+    // 先看内存；服务重启后回落到数据库（2 小时内有效）
+    let share = if let Some(cached) = st.shares.get(&key) {
+        if cached.uid != user.uid {
+            return Err(AppError::NotFound("分享会话不存在".into()));
+        }
+        cached.share.clone()
+    } else if let Some(json) = st.db.load_share(&key, user.uid)? {
+        let share: ShareRef = serde_json::from_str(&json)?;
+        st.shares.insert(
+            key.clone(),
+            CachedShare {
+                uid: user.uid,
+                share: share.clone(),
+                created_at: std::time::Instant::now(),
+            },
+        );
+        share
+    } else {
+        return Err(AppError::NotFound(
+            "分享会话已过期，请重新解析链接".into(),
+        ));
+    };
+    let mut share = share;
 
     let (mut client, acc_id) = client_for(&st, user.uid, share.pan).await?;
     let dir = if q.dir.is_empty() { "0" } else { q.dir.as_str() };
@@ -518,8 +569,11 @@ async fn create_tasks(
         )));
     }
 
-    let storage = match body.storage.unwrap_or(settings.storage) {
-        s if s == "sequential" => crate::engine::StorageMode::Sequential,
+    st.engine
+        .set_rate_limit(settings.max_speed_kbps as u64 * 1024);
+    let storage = match body.storage.unwrap_or(settings.storage).as_str() {
+        "sequential" => crate::engine::StorageMode::Sequential,
+        "auto" => crate::engine::detect_storage_mode(&dest_dir),
         _ => crate::engine::StorageMode::Shared,
     };
     // 下载前空间检查（原桌面版同款）：算不出来/查不到一律放行，宁可漏拦不可误挡
@@ -622,8 +676,7 @@ async fn resume_task(
         .get(&id)
         .filter(|t| t.uid == user.uid)
         .ok_or_else(|| AppError::NotFound("任务不存在".into()))?;
-    task.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-    *task.status.write() = crate::engine::TaskStatus::Running;
+    st.engine.resume(&task);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -641,6 +694,7 @@ async fn remove_task(
     task.cancel.cancel();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     st.engine.remove(&id);
+    let _ = st.db.delete_task_row(&id);
     if q.get("delete_file").map(|v| v == "true").unwrap_or(false) {
         let _ = std::fs::remove_file(&task.temp_path);
         let _ = std::fs::remove_file(&task.dest_path);
@@ -669,13 +723,6 @@ async fn task_links(
     let link = links
         .first()
         .ok_or_else(|| AppError::NotFound("没有可用直链".into()))?;
-    let hdr = |name: &str| {
-        link.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("")
-    };
     let sh = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let text = match q.fmt.as_str() {
         "curl" => {
@@ -975,6 +1022,7 @@ fn persist_client_credential(
     let old: Credential = serde_json::from_str(&st.cipher.decrypt(&row.credential)?)?;
     let changed = old.refresh_token != cred.refresh_token
         || old.access_token != cred.access_token
+        || old.cookie != cred.cookie
         || (cred.expires_at > 0 && (cred.expires_at - old.expires_at).abs() > 60);
     if !changed {
         return Ok(());
