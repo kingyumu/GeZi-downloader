@@ -1,31 +1,21 @@
 import {
-  CheckCircleTwoTone,
+  CheckCircleFilled,
   DeleteOutlined,
-  KeyOutlined,
   PlusOutlined,
   StarFilled,
   StarOutlined,
-  SafetyCertificateOutlined,
   UserOutlined,
 } from '@ant-design/icons'
 import {
-  Alert,
   App as AntApp,
   Avatar,
-  Button,
-  Card,
-  Col,
   Collapse,
-  Descriptions,
-  Empty,
   Input,
   Modal,
   Popconfirm,
-  Row,
   Segmented,
   Space,
-  Tag,
-  Tooltip,
+  Switch,
   Typography,
 } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
@@ -64,11 +54,6 @@ export default function Accounts({ accounts, onChanged }: Props) {
     return m
   }, [accounts])
 
-  const openFor = (p: PanKind) => {
-    setPan(p)
-    setOpen(true)
-  }
-
   const submit = async () => {
     setSubmitting(true)
     try {
@@ -93,193 +78,115 @@ export default function Accounts({ accounts, onChanged }: Props) {
     }
   }
 
-  const label = (text: string, required = false) => (
-    <div style={{ marginBottom: 6 }}>
-      <Typography.Text strong style={{ fontSize: 13 }}>
-        {text}
-      </Typography.Text>
-      {required && (
-        <Typography.Text type="danger" style={{ marginLeft: 4, fontSize: 13 }}>
-          *
-        </Typography.Text>
-      )}
-    </div>
-  )
-
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Alert
-        type="info"
-        showIcon
-        icon={<SafetyCertificateOutlined />}
-        message="凭证只保存在这台 NAS 上"
-        description="Cookie / refresh_token 使用 AES-256-GCM 加密后落库，只在服务端调用网盘接口，不会回传到浏览器。"
-      />
+    <Space direction="vertical" size={18} style={{ width: '100%' }}>
+      <div className="group-footer" style={{ padding: '0 4px', margin: '0 0 14px' }}>
+        Cookie 与 refresh_token 使用 AES-256-GCM 加密后保存在这台 NAS 上，不会回传到浏览器。
+      </div>
 
-      <Row gutter={[14, 14]}>
-        {pans.map((p) => {
-          const list = grouped[p] || []
-          const meta = panMeta[p]
-          return (
-            <Col xs={24} md={8} key={p} style={{ display: 'flex' }}>
-              <Card
-                variant="outlined"
-                className="gezi-soft-card"
-                style={{ width: '100%', height: '100%' }}
-                styles={{
-                  body: { padding: 18, display: 'flex', flexDirection: 'column', gap: 12 },
-                }}
-                title={
-                  <Space>
-                    <div
-                      className="gezi-pan-badge"
-                      style={{ background: meta.color, fontSize: list.length ? 13 : 14 }}
+      {pans.map((p) => {
+        const list = grouped[p] || []
+        const meta = panMeta[p]
+        return (
+          <div className="group" key={p}>
+            <div className="group-header">{meta.label}</div>
+            <div className="group-body">
+              {list.length === 0 ? (
+                <div className="row">
+                  <span className="row-sub">还没有导入账号</span>
+                </div>
+              ) : (
+                list.map((a) => (
+                  <div key={a.id} className="row">
+                    <Avatar
+                      size={34}
+                      src={a.avatar || undefined}
+                      icon={!a.avatar ? <UserOutlined /> : undefined}
+                      style={{ background: 'var(--fill)', color: 'var(--label-2)' }}
                     >
-                      {meta.short}
-                    </div>
-                    <span>{meta.label}</span>
-                    {list.length > 0 && (
-                      <Tag style={{ borderRadius: 20, marginInlineStart: 2 }}>{list.length} 个</Tag>
-                    )}
-                  </Space>
-                }
-                extra={
-                  <Tooltip title="导入账号">
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<PlusOutlined />}
-                      onClick={() => openFor(p)}
-                    />
-                  </Tooltip>
-                }
-              >
-                {list.length === 0 ? (
-                  <div
-                    style={{
-                      flex: 1,
-                      display: 'grid',
-                      placeItems: 'center',
-                      minHeight: 150,
-                    }}
-                  >
-                    <Empty
-                      image={Empty.PRESENTED_IMAGE_SIMPLE}
-                      description={
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          还没有导入账号
-                        </Typography.Text>
-                      }
-                    >
-                      <Button size="small" type="primary" ghost onClick={() => openFor(p)}>
-                        导入
-                      </Button>
-                    </Empty>
-                  </div>
-                ) : (
-                  <Space direction="vertical" style={{ width: '100%' }} size={8}>
-                    {list.map((a) => (
-                      <div
-                        key={a.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          border: '1px solid rgba(140,140,160,0.16)',
-                          background: 'rgba(140,140,160,0.04)',
+                      {a.name?.slice(0, 1)}
+                    </Avatar>
+                    <span className="row-main">
+                      <span className="row-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {a.name || '未命名账号'}
+                        {defaults[a.pan] === a.id && (
+                          <span className="pill blue">
+                            <StarFilled /> 默认
+                          </span>
+                        )}
+                      </span>
+                      <span className="row-sub">
+                        更新于 {timeAgo(a.updated_at)} · <CheckCircleFilled style={{ color: 'var(--green)' }} /> 已校验
+                      </span>
+                    </span>
+                    <span className="row-actions">
+                      <button
+                        className="btn-text"
+                        aria-label="设为默认账号"
+                        onClick={async () => {
+                          try {
+                            await api.setDefaultAccount(a.id)
+                            setDefaults((d) => ({ ...d, [a.pan]: a.id }))
+                            message.success('已设为默认账号')
+                          } catch (e) {
+                            message.error((e as Error).message)
+                          }
                         }}
                       >
-                        <Avatar
-                          size={36}
-                          src={a.avatar || undefined}
-                          icon={!a.avatar ? <UserOutlined /> : undefined}
-                          style={{ background: 'rgba(91,91,214,0.16)', color: '#5B5BD6' }}
-                        >
-                          {a.name?.slice(0, 1)}
-                        </Avatar>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <Typography.Text strong ellipsis style={{ maxWidth: 120 }}>
-                              {a.name || '未命名账号'}
-                            </Typography.Text>
-                            <CheckCircleTwoTone twoToneColor="#12B76A" />
-                            {defaults[a.pan] === a.id && (
-                              <Tag color="blue" style={{ borderRadius: 20, marginInlineEnd: 0 }}>
-                                默认
-                              </Tag>
-                            )}
-                          </div>
-                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                            更新于 {timeAgo(a.updated_at)}
-                          </Typography.Text>
-                        </div>
-                        <Space size={0}>
-                          <Tooltip title={defaults[a.pan] === a.id ? '已是默认账号' : '设为默认账号'}>
-                            <Button
-                              type="text"
-                              size="small"
-                              icon={
-                                defaults[a.pan] === a.id ? (
-                                  <StarFilled style={{ color: '#F5B942' }} />
-                                ) : (
-                                  <StarOutlined />
-                                )
-                              }
-                              onClick={async () => {
-                                try {
-                                  await api.setDefaultAccount(a.id)
-                                  setDefaults((d) => ({ ...d, [a.pan]: a.id }))
-                                  message.success('已设为该网盘的默认账号')
-                                } catch (e) {
-                                  message.error((e as Error).message)
-                                }
-                              }}
-                            />
-                          </Tooltip>
-                          <Tooltip title="校验登录态">
-                            <Button
-                              type="text"
-                              size="small"
-                              icon={<KeyOutlined />}
-                              onClick={async () => {
-                                try {
-                                  const r = await api.checkAccount(a.id)
-                                  message.success(`登录态有效：${r.name}`)
-                                } catch (e) {
-                                  message.error((e as Error).message)
-                                }
-                              }}
-                            />
-                          </Tooltip>
-                          <Popconfirm
-                            title="删除账号？"
-                            description="相关下载任务仍会继续，但失败后无法重新取链。"
-                            onConfirm={async () => {
-                              try {
-                                await api.deleteAccount(a.id)
-                                message.success('已删除')
-                                onChanged()
-                              } catch (e) {
-                                message.error((e as Error).message)
-                              }
-                            }}
-                          >
-                            <Tooltip title="删除">
-                              <Button type="text" size="small" danger icon={<DeleteOutlined />} />
-                            </Tooltip>
-                          </Popconfirm>
-                        </Space>
-                      </div>
-                    ))}
-                  </Space>
-                )}
-              </Card>
-            </Col>
-          )
-        })}
-      </Row>
+                        {defaults[a.pan] === a.id ? <StarFilled /> : <StarOutlined />}
+                      </button>
+                      <button
+                        className="btn-text"
+                        onClick={async () => {
+                          try {
+                            const r = await api.checkAccount(a.id)
+                            message.success(`登录态有效：${r.name}`)
+                          } catch (e) {
+                            message.error((e as Error).message)
+                          }
+                        }}
+                      >
+                        校验
+                      </button>
+                      <Popconfirm
+                        title="删除账号？"
+                        description="相关任务仍会继续，但失败后无法重新取链。"
+                        okText="删除"
+                        cancelText="取消"
+                        onConfirm={async () => {
+                          try {
+                            await api.deleteAccount(a.id)
+                            message.success('已删除')
+                            onChanged()
+                          } catch (e) {
+                            message.error((e as Error).message)
+                          }
+                        }}
+                      >
+                        <button className="btn-text danger" aria-label={`删除 ${a.name}`}>
+                          <DeleteOutlined />
+                        </button>
+                      </Popconfirm>
+                    </span>
+                  </div>
+                ))
+              )}
+              <button
+                className="row row-link"
+                onClick={() => {
+                  setPan(p)
+                  setOpen(true)
+                }}
+              >
+                <PlusOutlined style={{ color: 'var(--accent-text)' }} />
+                <span className="row-title" style={{ color: 'var(--accent-text)', fontWeight: 500 }}>
+                  导入{meta.label}账号
+                </span>
+              </button>
+            </div>
+          </div>
+        )
+      })}
 
       <Modal
         open={open}
@@ -288,13 +195,12 @@ export default function Accounts({ accounts, onChanged }: Props) {
         onOk={submit}
         okText="校验并保存"
         confirmLoading={submitting}
-        width={660}
+        width={620}
         destroyOnHidden
       >
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <Segmented
             block
-            size="large"
             value={pan}
             onChange={(v) => setPan(v as PanKind)}
             options={pans.map((p) => ({ label: panMeta[p].label, value: p }))}
@@ -303,7 +209,9 @@ export default function Accounts({ accounts, onChanged }: Props) {
           {pan === 'quark' || pan === 'uc' ? (
             <>
               <div>
-                {label('Cookie', true)}
+                <div className="group-header" style={{ paddingLeft: 0 }}>
+                  Cookie
+                </div>
                 <Input.TextArea
                   rows={4}
                   value={cookie}
@@ -319,15 +227,12 @@ export default function Accounts({ accounts, onChanged }: Props) {
                     key: 'how',
                     label: <span style={{ fontSize: 13 }}>怎么拿到 Cookie？</span>,
                     children: (
-                      <Space direction="vertical" size={6} style={{ fontSize: 12 }}>
+                      <Space direction="vertical" size={6} style={{ fontSize: 13 }}>
                         <span>
                           1. 浏览器登录 {pan === 'quark' ? 'pan.quark.cn' : 'drive.uc.cn'}（网页版）
                         </span>
                         <span>2. F12 → Application / 存储 → Cookies → 选中对应域名</span>
-                        <span>3. 复制 __puus 的值；也可以整行全选复制</span>
-                        <Typography.Text type="secondary">
-                          Cookie 等同于登录态，请只保存在自己的设备上。
-                        </Typography.Text>
+                        <span>3. 复制 __puus 的值，或整行全选复制</span>
                       </Space>
                     ),
                   },
@@ -337,7 +242,9 @@ export default function Accounts({ accounts, onChanged }: Props) {
           ) : (
             <>
               <div>
-                {label('refresh_token', true)}
+                <div className="group-header" style={{ paddingLeft: 0 }}>
+                  refresh_token
+                </div>
                 <Input.TextArea
                   rows={3}
                   value={refreshToken}
@@ -347,11 +254,13 @@ export default function Accounts({ accounts, onChanged }: Props) {
                 />
               </div>
               <div>
-                {label('access_token（可选，网页登录只拿到短期令牌时填这里）')}
+                <div className="group-header" style={{ paddingLeft: 0 }}>
+                  access_token（可选）
+                </div>
                 <Input
                   value={accessToken}
                   onChange={(e) => setAccessToken(e.target.value)}
-                  placeholder="eyJhbGciOi..."
+                  placeholder="网页登录只拿到短期令牌时填这里"
                   spellCheck={false}
                 />
               </div>
@@ -362,28 +271,28 @@ export default function Accounts({ accounts, onChanged }: Props) {
                     key: 'how',
                     label: <span style={{ fontSize: 13 }}>怎么拿到 refresh_token？</span>,
                     children: (
-                      <Descriptions column={1} size="small" style={{ fontSize: 12 }}>
-                        <Descriptions.Item label="方式一">
-                          登录 alipan.com 后，从浏览器网络请求的 token 响应里复制 refresh_token 字段。
-                        </Descriptions.Item>
-                        <Descriptions.Item label="方式二">
-                          使用阿里云盘开放平台的 OAuth 授权流程获取。
-                        </Descriptions.Item>
-                      </Descriptions>
+                      <Typography.Paragraph style={{ fontSize: 13, marginBottom: 0 }}>
+                        登录 alipan.com 后，从浏览器网络请求的 token 响应里复制 refresh_token 字段；
+                        或使用阿里云盘开放平台的 OAuth 授权流程获取。
+                      </Typography.Paragraph>
                     ),
                   },
                 ]}
               />
+              <Space>
+                <Switch size="small" disabled />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  设备签名会由程序本地生成并自动注册
+                </Typography.Text>
+              </Space>
             </>
           )}
 
           <div>
-            {label('备注名（可选）')}
-            <Input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="例如：主账号"
-            />
+            <div className="group-header" style={{ paddingLeft: 0 }}>
+              备注名（可选）
+            </div>
+            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：主账号" />
           </div>
 
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>

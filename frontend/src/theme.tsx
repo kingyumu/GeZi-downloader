@@ -3,20 +3,19 @@ import zhCN from 'antd/locale/zh_CN'
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
 type Mode = 'light' | 'dark'
+type Pref = 'auto' | 'light' | 'dark'
 
 interface Ctx {
   mode: Mode
-  setTheme: (t: 'auto' | 'light' | 'dark') => void
-  preference: 'auto' | 'light' | 'dark'
+  preference: Pref
+  setTheme: (t: Pref) => void
 }
 
-const ThemeCtx = createContext<Ctx>({ mode: 'light', setTheme: () => {}, preference: 'auto' })
-
+const ThemeCtx = createContext<Ctx>({ mode: 'light', preference: 'auto', setTheme: () => {} })
 export const useTheme = () => useContext(ThemeCtx)
 
-function systemPrefersDark() {
-  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
-}
+const darkQuery = () =>
+  typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
 
 export function ThemeProvider({
   children,
@@ -24,11 +23,11 @@ export function ThemeProvider({
   onPreferenceChange,
 }: {
   children: ReactNode
-  initial?: 'auto' | 'light' | 'dark'
-  onPreferenceChange?: (t: 'auto' | 'light' | 'dark') => void
+  initial?: Pref
+  onPreferenceChange?: (t: Pref) => void
 }) {
-  const [preference, setPreference] = useState<'auto' | 'light' | 'dark'>(initial)
-  const [systemDark, setSystemDark] = useState(systemPrefersDark())
+  const [preference, setPreference] = useState<Pref>(initial)
+  const [systemDark, setSystemDark] = useState(darkQuery())
 
   useEffect(() => {
     const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -42,7 +41,7 @@ export function ThemeProvider({
 
   useEffect(() => {
     document.documentElement.dataset.theme = mode
-    document.body.style.background = mode === 'dark' ? '#0f1115' : '#f5f6fa'
+    document.documentElement.style.colorScheme = mode
   }, [mode])
 
   const value = useMemo<Ctx>(
@@ -57,6 +56,27 @@ export function ThemeProvider({
     [mode, preference, onPreferenceChange],
   )
 
+  // 与 assets/apple-style.css 对齐的语义色（浅色/深色两套）
+  const light = {
+    bg: '#f2f2f7',
+    cell: '#ffffff',
+    label: '#000000',
+    label2: 'rgba(60,60,67,0.73)',
+    separator: 'rgba(60,60,67,0.20)',
+    fill: 'rgba(120,120,128,0.16)',
+    accent: '#007aff',
+  }
+  const dark = {
+    bg: '#000000',
+    cell: '#1c1c1e',
+    label: '#ffffff',
+    label2: 'rgba(235,235,245,0.6)',
+    separator: 'rgba(84,84,88,0.6)',
+    fill: 'rgba(120,120,128,0.32)',
+    accent: '#0a84ff',
+  }
+  const p = mode === 'dark' ? dark : light
+
   return (
     <ThemeCtx.Provider value={value}>
       <ConfigProvider
@@ -65,26 +85,27 @@ export function ThemeProvider({
         theme={{
           algorithm: mode === 'dark' ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
           token: {
-            colorPrimary: '#5B5BD6',
-            colorInfo: '#5B5BD6',
+            colorPrimary: p.accent,
+            colorInfo: p.accent,
+            colorBgLayout: p.bg,
+            colorBgContainer: p.cell,
+            colorText: p.label,
+            colorTextSecondary: p.label2,
+            colorBorder: p.separator,
+            colorSplit: p.separator,
             borderRadius: 10,
-            fontSize: 14,
+            fontSize: 15,
             fontFamily:
-              "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
-            colorBgLayout: mode === 'dark' ? '#0f1115' : '#f5f6fa',
+              '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
           },
           components: {
-            Card: { borderRadiusLG: 14 },
+            Button: { controlHeight: 36, fontWeight: 500, primaryShadow: 'none' },
+            Input: { controlHeight: 40, activeShadow: 'none' },
+            Card: { borderRadiusLG: 12 },
             Modal: { borderRadiusLG: 16 },
-            Button: { controlHeight: 36, fontWeight: 500 },
-            Input: { controlHeight: 40 },
-            Table: { headerBg: mode === 'dark' ? '#171a21' : '#fafbfc' },
-            Menu: {
-              itemBorderRadius: 10,
-              itemMarginInline: 8,
-              itemHeight: 42,
-              itemSelectedBg: mode === 'dark' ? 'rgba(91,91,214,0.22)' : 'rgba(91,91,214,0.10)',
-            },
+            Segmented: { itemSelectedBg: mode === 'dark' ? '#636366' : '#ffffff' },
+            Table: { headerBg: 'transparent', borderColor: p.separator },
+            Menu: { itemBorderRadius: 8, itemHeight: 40 },
           },
         }}
       >

@@ -1,5 +1,5 @@
-import { FolderOutlined, HomeOutlined, ArrowUpOutlined } from '@ant-design/icons'
-import { App as AntApp, Button, Empty, Input, List, Modal, Space, Spin, Tag, Typography } from 'antd'
+import { ArrowUpOutlined, FolderOutlined, HomeOutlined } from '@ant-design/icons'
+import { App as AntApp, Button, Empty, Input, Modal, Space, Spin, Typography } from 'antd'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { pickNasDirectory } from '../fnos'
@@ -15,7 +15,12 @@ interface Props {
 export default function DirPicker({ open, value, onClose, onOk }: Props) {
   const { message } = AntApp.useApp()
   const [path, setPath] = useState('')
-  const [data, setData] = useState<{ path: string; parent: string; entries: DirEntry[]; default: string } | null>(null)
+  const [data, setData] = useState<{
+    path: string
+    parent: string
+    entries: DirEntry[]
+    default: string
+  } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
@@ -44,35 +49,31 @@ export default function DirPicker({ open, value, onClose, onOk }: Props) {
       open={open}
       title="选择下载目录"
       onCancel={onClose}
-      width={620}
-      okText="下载到这里"
+      width={560}
+      okText="使用这个目录"
       onOk={() => onOk(path)}
       okButtonProps={{ disabled: !path }}
       destroyOnHidden
     >
-      <Space direction="vertical" style={{ width: '100%' }} size={12}>
-        <Space.Compact style={{ width: '100%' }}>
-          <Input
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            onPressEnter={() => load(path)}
-            prefix={<FolderOutlined style={{ opacity: 0.5 }} />}
-            placeholder="NAS 绝对路径，例如 /vol1/1000/Downloads"
-          />
-          <Button onClick={() => load(path)}>前往</Button>
-        </Space.Compact>
+      <Space direction="vertical" style={{ width: '100%' }} size={14}>
+        <Input
+          value={path}
+          onChange={(e) => setPath(e.target.value)}
+          onPressEnter={() => load(path)}
+          addonAfter={<a onClick={() => load(path)}>前往</a>}
+          prefix={<FolderOutlined style={{ color: 'var(--label-3)' }} />}
+          placeholder="NAS 绝对路径"
+        />
 
-        <Space wrap size={8}>
-          <Button
-            size="small"
-            icon={<HomeOutlined />}
-            disabled={!data?.default}
-            onClick={() => data?.default && load(data.default)}
-          >
-            应用默认
-          </Button>
-          <Button
-            size="small"
+        <div className="chips" style={{ padding: 0 }}>
+          <button className="chip" disabled={!data?.default} onClick={() => data?.default && load(data.default)}>
+            <HomeOutlined /> 应用默认
+          </button>
+          <button className="chip" disabled={!data?.parent} onClick={() => data?.parent && load(data.parent)}>
+            <ArrowUpOutlined /> 上一级
+          </button>
+          <button
+            className="chip"
             onClick={async () => {
               try {
                 const p = await pickNasDirectory()
@@ -83,53 +84,40 @@ export default function DirPicker({ open, value, onClose, onOk }: Props) {
             }}
           >
             飞牛选择器
-          </Button>
-          <Button
-            size="small"
-            icon={<ArrowUpOutlined />}
-            disabled={!data?.parent}
-            onClick={() => data?.parent && load(data.parent)}
-          >
-            上一级
-          </Button>
-          {data?.default && (
-            <Tag color="blue" style={{ borderRadius: 20 }}>
-              默认：{data.default}
-            </Tag>
-          )}
-        </Space>
+          </button>
+        </div>
 
         {error && <Typography.Text type="danger">{error}</Typography.Text>}
 
-        <div style={{ height: 280, overflow: 'auto', border: '1px solid rgba(140,140,160,0.18)', borderRadius: 10 }}>
-          {loading ? (
-            <div style={{ padding: 60, textAlign: 'center' }}>
-              <Spin />
-            </div>
-          ) : dirs.length === 0 ? (
-            <Empty style={{ padding: 40 }} description="这里没有子文件夹" />
-          ) : (
-            <List
-              size="small"
-              dataSource={dirs}
-              renderItem={(item) => (
-                <List.Item
-                  style={{ cursor: 'pointer', paddingInline: 14 }}
-                  onClick={() => load(item.path)}
-                  extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>进入</Typography.Text>}
-                >
-                  <Space>
-                    <FolderOutlined style={{ color: '#F5B942' }} />
-                    {item.name}
-                  </Space>
-                </List.Item>
-              )}
-            />
-          )}
+        <div className="group" style={{ marginBottom: 0, maxHeight: 300, overflow: 'auto' }}>
+          <div className="group-header">{data?.path || '目录'}</div>
+          <div className="group-body">
+            {loading ? (
+              <div className="row" style={{ justifyContent: 'center' }}>
+                <Spin />
+              </div>
+            ) : dirs.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有子文件夹" style={{ padding: 24 }} />
+            ) : (
+              dirs.map((d) => (
+                <button key={d.path} className="row row-link" onClick={() => load(d.path)}>
+                  <FolderOutlined style={{ color: '#f5b942', fontSize: 18 }} />
+                  <span className="row-title" style={{ flex: 1 }}>
+                    {d.name}
+                  </span>
+                  <span className="row-value">进入</span>
+                </button>
+              ))
+            )}
+          </div>
         </div>
+
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          提示：应用需要对该目录有写权限。拿不准时直接用「应用默认」，它在应用共享目录内。
+          应用需要对该目录有写权限；拿不准时直接用「应用默认」。
         </Typography.Text>
+        <Button type="link" style={{ padding: 0 }} onClick={() => data?.default && onOk(data.default)}>
+          直接使用应用默认目录
+        </Button>
       </Space>
     </Modal>
   )

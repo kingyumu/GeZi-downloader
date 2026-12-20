@@ -178,7 +178,7 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 | 分享链接解析（四类文案、提取码、伪装域名） | ✅ 单元测试 |
 | 分片下载 / 顺序写 / 失败兜底 | ✅ 集成测试（本地 mock HTTP，3.5MB 字节一致） |
 | 暂停后停止写入、继续后完成且字节一致 | ✅ 集成测试（慢速 mock 服务器） |
-| 界面布局（无横向溢出 / 主题切换 / 导航 / 源码入口 / 移动端） | ✅ Playwright 21 项断言全过 |
+| 界面布局（无横向溢出 / 主题切换 / 导航 / 诊断包入口 / 移动端） | ✅ Playwright 21 项断言全过 |
 | 前端构建、API 联通、静态托管 | ✅ 实测（本地起服务 curl 验证） |
 | fpk 打包（x86 / arm） | ✅ 已用 fnpack 出包 |
 | 真实账号取链并下载到 NAS | ✅ 实测：夸克账号，PDF 666,920 B / MP4 47,654,277 B 字节一致 |
@@ -199,6 +199,13 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 | 边下边播 | ⚠️ 逻辑已实现（Range 接口），未用真实视频端到端验证 |
 
 ---
+
+## 🎨 界面设计
+
+界面按 Apple Human Interface Guidelines 重构：分组列表（`lists-and-tables.md`）、大标题与工具栏
+（`toolbars.md`）、窄屏底部标签栏（`tab-bars.md`）、分段控件（`segmented-controls.md`）、
+系统字体与语义色（`typography.md` / `color.md`），并保留深色模式与键盘焦点。
+设计参考：[dickwu/apple-design-skill](https://github.com/dickwu/apple-design-skill)（副本见 `docs/design/apple-design-skill`）。
 
 ## 🔎 与原版差异审计
 
@@ -225,7 +232,7 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 - 本应用是移植到飞牛 fnOS 的**非官方** Web 版本，与各网盘服务商及飞牛官方均无隶属关系。
 
 - 按 AGPL-3.0 第 13 条，**通过网络使用本应用的用户有权获得对应源码**：源码地址
-  <https://github.com/kingyumu/GeZi-downloader>，应用内「设置 → 关于」也给出了入口。
+  <https://github.com/kingyumu/GeZi-downloader>，应用内「设置」页底部也给出了源码链接。
 - 本项目为**非官方第三方客户端**，与各网盘服务商及飞牛官方均无隶属关系。
 - 请仅用于下载你有权访问的内容；因使用本工具产生的任何后果由使用者自行承担。
 - 网盘接口可能随时变更；风控、限流、封号风险由使用者自行评估。
