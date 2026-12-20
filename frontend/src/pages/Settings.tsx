@@ -285,9 +285,26 @@ export default function SettingsPage({ settings, onSaved }: Props) {
         </Typography.Paragraph>
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
           开源协议 AGPL-3.0：按第 13 条，通过网络使用本应用的用户有权获得对应源码。
-          本应用源自 huaotem-bot/GeZi-downloader（Copyright (C) 2026 Yi Yuan）。
+          本应用是 GeZi-downloader（原作者{' '}
+          <a href="https://github.com/huaotem-bot/GeZi-downloader" target="_blank" rel="noreferrer">
+            huaotem-bot
+          </a>
+          ）移植到飞牛 fnOS 的非官方 Web 版本；移植与维护{' '}
+          <a href="https://github.com/kingyumu/GeZi-downloader" target="_blank" rel="noreferrer">
+            kingyumu
+          </a>
+          ，发布者：无理数。
         </Typography.Paragraph>
         <Space wrap>
+          <Button
+            size="small"
+            icon={<GithubOutlined />}
+            href="https://github.com/huaotem-bot/GeZi-downloader"
+            target="_blank"
+            rel="noreferrer"
+          >
+            原作者仓库
+          </Button>
           <Button
             size="small"
             icon={<GithubOutlined />}
@@ -295,7 +312,7 @@ export default function SettingsPage({ settings, onSaved }: Props) {
             target="_blank"
             rel="noreferrer"
           >
-            查看源码
+            移植仓库
           </Button>
           <Button size="small" icon={<InfoCircleOutlined />} href={api.diagUrl()} target="_blank">
             导出诊断包

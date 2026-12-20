@@ -1,6 +1,6 @@
 # 鸽子下载 · GeZi for fnOS
 
-> 跑在飞牛 NAS 上的四网盘分享链接下载器 —— 夸克 / UC / 阿里云盘。
+> 跑在飞牛 NAS 上的三网盘分享链接下载器 —— 夸克 / UC / 阿里云盘。
 > 粘贴分享链接，免转存拿直链，多连接分片下载，断点续传，文件直接落到 NAS。
 >
 > 这是 [GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Windows 桌面版）的
@@ -217,8 +217,12 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 
 ## 📜 许可证与免责
 
-本项目以 **GNU Affero General Public License v3.0** 发布（见 [LICENSE](LICENSE)），
-源自 [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Copyright (C) 2026 Yi Yuan，AGPL-3.0）。
+本项目以 **GNU Affero General Public License v3.0** 发布（见 [LICENSE](LICENSE)）。
+
+- **原作者**：[huaotem-bot](https://github.com/huaotem-bot)，原项目 [GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Copyright (C) 2026 Yi Yuan，AGPL-3.0）
+- **移植与维护**：[kingyumu/GeZi-downloader](https://github.com/kingyumu/GeZi-downloader)
+- **发布者**：无理数
+- 本应用是移植到飞牛 fnOS 的**非官方** Web 版本，与各网盘服务商及飞牛官方均无隶属关系。
 
 - 按 AGPL-3.0 第 13 条，**通过网络使用本应用的用户有权获得对应源码**：源码地址
   <https://github.com/kingyumu/GeZi-downloader>，应用内「设置 → 关于」也给出了入口。
