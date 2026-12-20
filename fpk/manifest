@@ -1,7 +1,7 @@
 appname               = si.diyu.gezi
 version               = 1.0.0
 display_name          = 鸽子下载
-desc                  = 三网盘（夸克 / UC / 阿里云盘）分享链接下载工具：免转存直链、多连接分片、断点续传，直接把文件下载到 NAS。<br/>本应用是 <a href="https://github.com/huaotem-bot/GeZi-downloader">GeZi-downloader</a>（原作者 huaotem-bot）移植到飞牛 fnOS 的<b>非官方</b> Web 版本，与各网盘服务商及飞牛官方均无隶属关系。<br/>移植与维护：<a href="https://github.com/kingyumu/GeZi-downloader">kingyumu/GeZi-downloader</a>　发布者：无理数<br/>请仅用于下载你有权访问的内容。
+desc                  = 三网盘（夸克 / UC / 阿里云盘）分享链接下载工具：免转存直链、多连接分片、断点续传，直接把文件下载到 NAS。<br/>本应用是 <a href="https://github.com/huaotem-bot/GeZi-downloader">https://github.com/huaotem-bot/GeZi-downloader</a>（原作者 huaotem-bot）移植到飞牛 fnOS 的<b>非官方</b> Web 版本，与各网盘服务商及飞牛官方均无隶属关系。<br/>移植与维护：<a href="https://github.com/kingyumu/GeZi-downloader">https://github.com/kingyumu/GeZi-downloader</a>　发布者：无理数<br/>请仅用于下载你有权访问的内容。
 platform              = x86
 source                = thirdparty
 maintainer            = huaotem-bot
