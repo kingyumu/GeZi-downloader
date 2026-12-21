@@ -101,8 +101,7 @@
 ├── frontend/           # React 19 + Ant Design 6 + Vite
 ├── fpk/                # 飞牛 FPK 包模板（manifest / cmd / config / wizard）
 ├── scripts/build-fpk.sh# 双架构交叉编译 + fnpack 打包
-├── dist-fpk/           # 打包输出（不入库）
-└── legacy/             # 原 Windows 桌面版（C# / WPF，仅作参考与对照）
+└── dist-fpk/           # 打包输出（不入库）
 ```
 
 ---
