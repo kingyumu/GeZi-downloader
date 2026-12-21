@@ -169,37 +169,6 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 
 ---
 
-## ✅ 已验证 / ⚠️ 未验证
-
-| 项 | 状态 |
-|---|---|
-| 夸克 / UC 接口连通（TLS、鉴权失败回包） | ✅ 实测：无效 Cookie 返回 401，业务接口可达 |
-| 无效凭证被拒绝（夸克 / UC / 阿里） | ✅ 实测 |
-| 分享链接解析（四类文案、提取码、伪装域名） | ✅ 单元测试 |
-| 分片下载 / 顺序写 / 失败兜底 | ✅ 集成测试（本地 mock HTTP，3.5MB 字节一致） |
-| 暂停后停止写入、继续后完成且字节一致 | ✅ 集成测试（慢速 mock 服务器） |
-| 界面布局（无横向溢出 / 主题切换 / 导航 / 诊断包入口 / 移动端） | ✅ Playwright 21 项断言全过 |
-| 前端构建、API 联通、静态托管 | ✅ 实测（本地起服务 curl 验证） |
-| fpk 打包（x86 / arm） | ✅ 已用 fnpack 出包 |
-| 真实账号取链并下载到 NAS | ✅ 实测：夸克账号，PDF 666,920 B / MP4 47,654,277 B 字节一致 |
-| **真实分享链接**解析 → 列目录 → 下载到 NAS | ✅ 实测：带提取码的分享，63 个文件；txt 1,697 B、docx 704,772 B、mp4 116,446,684 B 全部完整（ffprobe 可解析，881 秒） |
-| 真实任务暂停 / 继续 | ✅ 实测：暂停后进度 3 秒内不再增长，恢复后继续并完成 |
-| 边下边播（HTTP Range） | ✅ 实测：下载中返回 206 + 正确 Content-Range，MP4 头部可解析 |
-| 服务端不支持 Range | ✅ 集成测试：自动降级单连接且文件字节一致 |
-| 全局并发 / 任务排队 | ✅ 实测：6 个任务并发时 3 运行 + 3 排队 |
-| 重启恢复 / 自动重试 | ✅ 集成测试 + 实测：视频任务重启后变为「已暂停」，继续后从断点续传 |
-| moov 预取 / 边下边播 | ✅ 真实 116MB 视频：开始即可播，Range 206，`video/mp4` |
-| 诊断包 | ✅ `/api/diag` 实测可下载，内容脱敏 |
-| 分享会话落库 | ✅ 实测：重启服务后用旧 share_key 仍能列目录 |
-| 夸克下载接口 md5 不可信 | ✅ 实测发现并排除（接口字段不是明文哈希） |
-| 夸克 CDN 身份校验（缺 Cookie 会 412） | ✅ 实测并修复：下载请求带同一份 Cookie 后返回 206 |
-| 夸克毫秒时间戳 | ✅ 实测并修复：分享文件的修改时间不再显示成 58935 年 |
-| 阿里云盘免转存取直链 | ⚠️ 未用真实账号验证；上游记录该端点不稳定（可能 410），失败会给出明确提示 |
-| 飞牛实机安装与网关访问 | ⚠️ 未在真机安装验证（未见安装环境） |
-| 边下边播 | ⚠️ 逻辑已实现（Range 接口），未用真实视频端到端验证 |
-
----
-
 ## 🎨 界面设计
 
 界面按 Apple Human Interface Guidelines 重构：分组列表（`lists-and-tables.md`）、大标题与工具栏
@@ -219,3 +188,35 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 - **重启恢复**：服务重启后未完成任务会回到列表并处于暂停状态，点继续会重新取链并按分片续传。
 - **无 WebView2 内嵌登录**：服务端形态没有内嵌浏览器，改为手动导入 Cookie / refresh_token（带图文引导）。
 - **自定义下载目录**：应用以独立包用户运行，只能写有权限的目录；拿不准就用「应用默认」。
+
+## 📜 许可证
+
+本项目以 **GNU Affero General Public License v3.0** 发布，详见 [LICENSE](LICENSE)。
+
+```
+Copyright (C) 2026  Yi Yuan
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+```
+
+这意味着：你可以自由使用、修改、分发本软件，
+但**任何分发（含修改版）都必须同样以 AGPL-3.0 开源**，并提供完整源代码。
+
+> ⚠️ AGPL-3.0 比 GPL-3.0 多一条：**如果你把修改版部署成网络服务供他人使用，
+> 也必须向这些使用者提供完整源代码**（第 13 条）。
+
+## ⚠️ 免责声明
+
+1. 本项目**仅供学习与技术研究**使用。
+2. 本项目通过调用**网盘的非公开接口**实现功能，可能随服务端变更而失效。
+3. 请勿将本软件用于**商业用途**，或用于**侵犯他人版权 / 违反服务条款**的行为。
+4. 使用者应自行承担因使用本软件产生的一切后果，作者不承担任何责任。
+5. 下载的内容版权归原权利人所有，请遵守相关法律法规。
