@@ -45,6 +45,8 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/history/{id}", delete(delete_history))
         .route("/dirs", get(list_dirs))
         .route("/diag", get(diagnostics))
+        .route("/favorites", get(list_favorites).post(add_favorite))
+        .route("/favorites/{id}", delete(delete_favorite))
 }
 
 // ---------------- 基础 ----------------
@@ -1189,4 +1191,73 @@ async fn diagnostics(
         HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
     );
     Ok(resp)
+}
+
+// ---------------- 收藏 ----------------
+
+#[derive(Serialize)]
+struct FavoriteView {
+    id: String,
+    url: String,
+    title: String,
+    created_at: i64,
+}
+
+async fn list_favorites(
+    State(st): State<Arc<AppState>>,
+    user: User,
+) -> AppResult<Json<Vec<FavoriteView>>> {
+    let conn = st.db.conn();
+    let mut stmt = conn.prepare(
+        "SELECT id, url, title, created_at FROM favorites WHERE uid=?1 ORDER BY created_at DESC LIMIT 100",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![user.uid], |r| {
+            Ok(FavoriteView {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                title: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct AddFavoriteBody {
+    url: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn add_favorite(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(body): Json<AddFavoriteBody>,
+) -> AppResult<Json<Value>> {
+    let url = body.url.trim();
+    if !url.starts_with("http") {
+        return Err(AppError::bad("收藏的链接格式不正确"));
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let conn = st.db.conn();
+    conn.execute(
+        "INSERT INTO favorites (id, uid, url, title, created_at) VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![id, user.uid, url, body.title.trim(), crate::engine::now()],
+    )?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn delete_favorite(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let conn = st.db.conn();
+    conn.execute(
+        "DELETE FROM favorites WHERE id=?1 AND uid=?2",
+        rusqlite::params![id, user.uid],
+    )?;
+    Ok(Json(json!({ "ok": true })))
 }

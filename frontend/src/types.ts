@@ -55,6 +55,13 @@ export interface Settings {
   aliyun_transfer?: boolean
 }
 
+export interface Favorite {
+  id: string
+  url: string
+  title: string
+  created_at: number
+}
+
 export interface ParseResult {
   share_key: string
   pan: PanKind

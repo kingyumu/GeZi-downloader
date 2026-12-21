@@ -76,6 +76,15 @@ impl Db {
                 json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS favorites (
+                id TEXT PRIMARY KEY,
+                uid INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_favorites_uid ON favorites(uid, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS shares (
                 key TEXT PRIMARY KEY,
                 uid INTEGER NOT NULL,

@@ -11,6 +11,8 @@ import {
   LinkOutlined,
   LockOutlined,
   QrcodeOutlined,
+  StarOutlined,
+  DeleteOutlined,
   ReloadOutlined,
   SoundOutlined,
   VideoCameraOutlined,
@@ -28,7 +30,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import DirPicker from '../components/DirPicker'
-import type { Account, FileEntry, ParseResult, Settings } from '../types'
+import type { Account, Favorite, FileEntry, ParseResult, Settings } from '../types'
 import { fileIcon, fmtBytes, fmtTime, panMeta } from '../util'
 
 interface Props {
@@ -77,6 +79,7 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
   const [passcode, setPasscode] = useState('')
   const [dragging, setDragging] = useState(false)
   const [recent, setRecent] = useState<string[]>([])
+  const [favorites, setFavorites] = useState<Favorite[]>([])
   const resultRef = useRef<HTMLDivElement>(null)
 
   const currentDir = dirStack[dirStack.length - 1]?.fid || '0'
@@ -93,6 +96,10 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
     } catch {
       /* 忽略 */
     }
+    void api
+      .favorites()
+      .then(setFavorites)
+      .catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -348,9 +355,25 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
             />
           </label>
           {input && (
-            <button className="chip" onClick={() => setInput('')}>
-              清空
-            </button>
+            <>
+              <button
+                className="chip"
+                onClick={async () => {
+                  try {
+                    await api.addFavorite(input, result?.share_id || '')
+                    setFavorites(await api.favorites())
+                    message.success('已收藏')
+                  } catch (e) {
+                    message.error((e as Error).message)
+                  }
+                }}
+              >
+                <StarOutlined /> 收藏
+              </button>
+              <button className="chip" onClick={() => setInput('')}>
+                清空
+              </button>
+            </>
           )}
         </div>
         {recent.length > 0 && (
@@ -371,6 +394,44 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
           </div>
         )}
       </div>
+
+      {!result && favorites.length > 0 && (
+        <div className="group">
+          <div className="group-header">收藏的分享</div>
+          <div className="group-body">
+            {favorites.map((f) => (
+              <div key={f.id} className="row">
+                <span className="icon-tile amber">
+                  <StarOutlined />
+                </span>
+                <button
+                  className="row-main"
+                  style={{ background: 'none', border: 0, textAlign: 'left', cursor: 'pointer' }}
+                  onClick={() => {
+                    setInput(f.url)
+                    void doParse(f.url)
+                  }}
+                >
+                  <span className="row-title" style={{ display: 'block' }}>
+                    {f.title ? `分享 ${f.title}` : f.url}
+                  </span>
+                  <span className="row-sub">{f.url}</span>
+                </button>
+                <button
+                  className="btn-text danger"
+                  aria-label="删除收藏"
+                  onClick={async () => {
+                    await api.deleteFavorite(f.id).catch(() => {})
+                    setFavorites((x) => x.filter((i) => i.id !== f.id))
+                  }}
+                >
+                  <DeleteOutlined />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {!result && (
         <>

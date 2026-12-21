@@ -105,6 +105,14 @@ export const api = {
     ),
 
   diagUrl: () => `${base}/api/diag`,
+  favorites: () => request<import('./types').Favorite[]>('/api/favorites'),
+  addFavorite: (url: string, title = '') =>
+    request<{ ok: boolean; id: string }>('/api/favorites', {
+      method: 'POST',
+      body: JSON.stringify({ url, title }),
+    }),
+  deleteFavorite: (id: string) =>
+    request<{ ok: boolean }>(`/api/favorites/${id}`, { method: 'DELETE' }),
   meta: () =>
     request<{ version: string; app_name: string; fnos: boolean; max_conns: number }>('/api/meta'),
 }

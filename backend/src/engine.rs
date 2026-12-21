@@ -184,6 +184,9 @@ struct PartsState {
     chunk: u64,
     /// 已完成区间 [start, end)
     done: Vec<(u64, u64)>,
+    /// 未完成分片已写入到的位置：(chunk_start, next_offset)
+    #[serde(default)]
+    partial: Vec<(u64, u64)>,
 }
 
 fn load_parts(path: &Path) -> Option<PartsState> {
@@ -666,8 +669,10 @@ impl Engine {
                 total,
                 chunk,
                 done: vec![],
+                partial: vec![],
             });
         parts.done.sort_by_key(|r| r.0);
+        parts.partial.retain(|(s, o)| *o > *s && *o <= total);
         // 重跑（自动重试 / 重启恢复）时进度必须以 parts 为准，
         // 否则会把上次已算过的字节再加一遍（实测出现过 3394/1697）。
         task.done.store(0, Ordering::Relaxed);
@@ -675,6 +680,9 @@ impl Engine {
         for (s, e) in &parts.done {
             task.chunks_done.fetch_add(1, Ordering::Relaxed);
             task.done.fetch_add(e - s, Ordering::Relaxed);
+        }
+        for (s, o) in &parts.partial {
+            task.done.fetch_add(o - s, Ordering::Relaxed);
         }
 
         if let Some(parent) = task.dest_path.parent() {
@@ -721,14 +729,21 @@ impl Engine {
         }
 
         // 4. 分片并发下载
-        let mut pending: Vec<(u64, u64)> = Vec::new();
+        let mut pending: Vec<(u64, u64, u64)> = Vec::new();
         for i in 0..nchunks {
             let start = i * chunk;
             let end = (start + chunk).min(total);
             let covered = parts.done.iter().any(|(s, e)| *s <= start && end <= *e);
-            if !covered {
-                pending.push((start, end));
+            if covered {
+                continue;
             }
+            let resume = parts
+                .partial
+                .iter()
+                .find(|(s, _)| *s == start)
+                .map(|(_, o)| *o)
+                .unwrap_or(start);
+            pending.push((start, end, resume));
         }
 
         // 连接爬坡：先开 8 条，每 1.5 秒加一条，直到目标并发。
@@ -759,9 +774,10 @@ impl Engine {
         let progress = Arc::new(ProgressCtx {
             parts: std::sync::Mutex::new(parts),
             parts_path: task.parts_path.clone(),
+            last_save: std::sync::Mutex::new(std::time::Instant::now()),
         });
 
-        for (start, end) in pending {
+        for (start, end, resume) in pending {
             let task = task.clone();
             let file = file.clone();
             let part = if sequential_parts {
@@ -787,7 +803,7 @@ impl Engine {
                     .await
                     .map_err(|_| anyhow::anyhow!("任务连接配额已关闭"))?;
                 engine
-                    .download_chunk(task, file, part, start, end, progress)
+                    .download_chunk(task, file, part, start, resume, end, progress)
                     .await
             }));
         }
@@ -879,6 +895,7 @@ impl Engine {
         file: Option<Arc<std::fs::File>>,
         part: Option<PathBuf>,
         start: u64,
+        start_at: u64,
         end: u64,
         progress: Arc<ProgressCtx>,
     ) -> anyhow::Result<()> {
@@ -895,8 +912,10 @@ impl Engine {
             ),
             None => None,
         };
-        let mut offset = start;
+        let mut offset = start_at.max(start).min(end);
         let mut counted: u64 = 0; // 本分片已计入 done 的字节（重试时回退）
+        let mut ck_bytes = 0u64;
+        let mut last_ck = std::time::Instant::now();
         let mut attempts = 0u32;
 
         while offset < end {
@@ -981,6 +1000,16 @@ impl Engine {
                                 bytes_since += take as u64;
                                 counted += take as u64;
                                 task.done.fetch_add(take as u64, Ordering::Relaxed);
+                                if file.is_some() {
+                                    ck_bytes += take as u64;
+                                    if last_ck.elapsed() >= Duration::from_secs(2)
+                                        || ck_bytes >= 8 * 1024 * 1024
+                                    {
+                                        progress.checkpoint(start, offset);
+                                        last_ck = std::time::Instant::now();
+                                        ck_bytes = 0;
+                                    }
+                                }
                                 self.throttle(take as u64).await;
 
                                 if last_check.elapsed() >= Duration::from_secs(3) {
@@ -1034,12 +1063,8 @@ impl Engine {
                 }
             }
         }
-        // 记录完成区间
-        {
-            let mut st = progress.parts.lock().unwrap();
-            st.done.push((start, end));
-            save_parts(&progress.parts_path, &st);
-        }
+        // 记录完成区间（同时清掉该分片的 partial 记录）
+        progress.complete(start, end);
         task.chunks_done.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1110,6 +1135,28 @@ impl Engine {
 struct ProgressCtx {
     parts: std::sync::Mutex<PartsState>,
     parts_path: PathBuf,
+    last_save: std::sync::Mutex<std::time::Instant>,
+}
+
+impl ProgressCtx {
+    /// 每 2 秒或 8MB 落一次盘，进程被杀时最多重下这点量
+    fn checkpoint(&self, start: u64, offset: u64) {
+        let mut st = self.parts.lock().unwrap();
+        st.partial.retain(|(s, _)| *s != start);
+        st.partial.push((start, offset));
+        let mut last = self.last_save.lock().unwrap();
+        if last.elapsed() >= Duration::from_secs(2) {
+            save_parts(&self.parts_path, &st);
+            *last = std::time::Instant::now();
+        }
+    }
+
+    fn complete(&self, start: u64, end: u64) {
+        let mut st = self.parts.lock().unwrap();
+        st.partial.retain(|(s, _)| *s != start);
+        st.done.push((start, end));
+        save_parts(&self.parts_path, &st);
+    }
 }
 
 pub fn now() -> i64 {
@@ -1490,5 +1537,37 @@ mod moov_tests {
         let (fast, found) = find_moov(&buf, 1_000_000);
         assert!(!fast);
         assert_eq!(found.unwrap(), (1_000_000 + mdat_len, 16));
+    }
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    #[test]
+    fn partial_and_done_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.parts");
+        let ctx = ProgressCtx {
+            parts: std::sync::Mutex::new(PartsState {
+                total: 100,
+                chunk: 50,
+                done: vec![],
+                partial: vec![],
+            }),
+            parts_path: path.clone(),
+            // 让 checkpoint 立即落盘
+            last_save: std::sync::Mutex::new(
+                std::time::Instant::now() - std::time::Duration::from_secs(5),
+            ),
+        };
+        ctx.checkpoint(0, 20);
+        ctx.checkpoint(50, 80);
+        ctx.complete(50, 100);
+
+        let st = load_parts(&path).expect("parts 应可读回");
+        assert_eq!(st.total, 100);
+        assert_eq!(st.done, vec![(50, 100)]);
+        assert_eq!(st.partial, vec![(0, 20)]);
     }
 }
