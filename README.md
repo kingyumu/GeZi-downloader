@@ -221,18 +221,3 @@ FNOS_NOSIGN=1 bash scripts/build-fpk.sh
 - **自定义下载目录**：应用以独立包用户运行，只能写有权限的目录；拿不准就用「应用默认」。
 
 ---
-
-## 📜 许可证与免责
-
-本项目以 **GNU Affero General Public License v3.0** 发布（见 [LICENSE](LICENSE)）。
-
-- **原作者**：[huaotem-bot](https://github.com/huaotem-bot)，原项目 [GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（Copyright (C) 2026 Yi Yuan，AGPL-3.0）
-- **移植与维护**：[kingyumu/GeZi-downloader](https://github.com/kingyumu/GeZi-downloader)
-- **发布者**：无理数
-- 本应用是移植到飞牛 fnOS 的**非官方** Web 版本，与各网盘服务商及飞牛官方均无隶属关系。
-
-- 按 AGPL-3.0 第 13 条，**通过网络使用本应用的用户有权获得对应源码**：源码地址
-  <https://github.com/kingyumu/GeZi-downloader>，应用内「设置」页底部也给出了源码链接。
-- 本项目为**非官方第三方客户端**，与各网盘服务商及飞牛官方均无隶属关系。
-- 请仅用于下载你有权访问的内容；因使用本工具产生的任何后果由使用者自行承担。
-- 网盘接口可能随时变更；风控、限流、封号风险由使用者自行评估。

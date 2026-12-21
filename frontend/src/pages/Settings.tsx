@@ -222,16 +222,7 @@ export default function SettingsPage({ settings, onSaved }: Props) {
       </div>
 
       <div style={{ textAlign: 'center', fontSize: 12, color: 'var(--label-3)', paddingBottom: 8 }}>
-        {saved ? '已保存' : '保存中…'} ·{' '}
-        <a
-          href="https://github.com/kingyumu/GeZi-downloader"
-          target="_blank"
-          rel="noreferrer"
-          style={{ color: 'var(--label-2)' }}
-        >
-          源码
-        </a>{' '}
-        · AGPL-3.0
+        {saved ? '已保存' : '保存中…'} · AGPL-3.0
       </div>
 
       <DirPicker
