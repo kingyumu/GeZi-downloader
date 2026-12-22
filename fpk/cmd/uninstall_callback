@@ -1,7 +1,9 @@
 #!/bin/bash
 ### 鸽子下载：卸载后清理（仅当用户选择彻底删除）
 
-if [ "${wizard_keep_data}" != "true" ]; then
+### 只有用户明确选择「彻底删除」(wizard_keep_data=false) 才删数据；
+### 空值、未选择、其它任何情况一律保留，避免误删。
+if [ "${wizard_keep_data}" = "false" ]; then
   if [ -n "${TRIM_DATA_SHARE_PATHS}" ]; then
     IFS=':' read -ra SHARE_PATHS <<< "${TRIM_DATA_SHARE_PATHS}"
     for p in "${SHARE_PATHS[@]}"; do
