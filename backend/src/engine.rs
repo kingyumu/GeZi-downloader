@@ -214,7 +214,7 @@ impl TaskHandle {
 
 // ---------------- 续传记录 ----------------
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Debug)]
 struct PartsState {
     total: u64,
     chunk: u64,
@@ -225,9 +225,82 @@ struct PartsState {
     partial: Vec<(u64, u64)>,
 }
 
-fn load_parts(path: &Path) -> Option<PartsState> {
-    let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+/// 读取续传状态。区分「文件不存在」（全新任务）与「读取/解析失败」：
+/// 读取失败必须报错，绝不能当成没有进度而触发整份重下。
+fn load_parts_checked(path: &Path) -> anyhow::Result<Option<PartsState>> {
+    match std::fs::read(path) {
+        Ok(raw) => match serde_json::from_slice::<PartsState>(&raw) {
+            Ok(st) => Ok(Some(st)),
+            Err(e) => Err(anyhow::anyhow!(
+                "续传状态文件损坏（{}）：{e}",
+                path.display()
+            )),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!(
+            "读取续传状态文件失败（{}）：{e}",
+            path.display()
+        )),
+    }
+}
+
+/// 校验续传时已有的临时文件确实存在且不短于记录的进度。
+/// 临时文件被外部删除或截断时，不能悄悄重建后把残缺文件当成完成。
+fn check_resume_temp(path: &Path, parts: &PartsState) -> anyhow::Result<()> {
+    let need = parts
+        .done
+        .iter()
+        .map(|(_, e)| *e)
+        .chain(parts.partial.iter().map(|(_, o)| *o))
+        .max()
+        .unwrap_or(0);
+    if need == 0 {
+        return Ok(());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() >= need => Ok(()),
+        Ok(meta) => anyhow::bail!(
+            "续传临时文件长度不足（{}）：按进度应至少 {need} 字节，实际 {} 字节（文件可能被截断）",
+            path.display(),
+            meta.len()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "续传临时文件不存在（{}），已保留任务状态，不会自动重下或重建；请删除该任务后重新下载",
+            path.display()
+        ),
+        Err(e) => anyhow::bail!("读取续传临时文件失败（{}）：{e}", path.display()),
+    }
+}
+
+/// 收尾长度核对：读取失败时短暂重试，避免瞬时 I/O 波动被误判；
+/// 长度不一致或文件不存在则明确失败（不会清空进度/整份重下）。
+fn verify_final_len(path: &Path, expected: u64) -> anyhow::Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3u64 {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                if meta.len() == expected {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "收尾长度核对失败：长度不一致（应有 {expected} 字节，实际 {} 字节，{}）",
+                    meta.len(),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(150 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let e = last_err.unwrap();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        anyhow::bail!("收尾长度核对失败：临时文件不存在（{}）", path.display());
+    }
+    anyhow::bail!("收尾长度核对读取失败（{}）：{e}", path.display());
 }
 
 fn save_parts(path: &Path, st: &PartsState) {
@@ -724,14 +797,31 @@ impl Engine {
         task.chunks_total.store(nchunks as u32, Ordering::Relaxed);
 
         // 3. 续传
-        let mut parts = load_parts(&task.parts_path)
-            .filter(|p| p.total == total && p.chunk == chunk)
-            .unwrap_or(PartsState {
+        let mut parts = match load_parts_checked(&task.parts_path)? {
+            Some(p) if p.total == total && p.chunk == chunk => p,
+            Some(p) => {
+                tracing::warn!(
+                    "任务 {} 的续传状态与当前分片参数不匹配（{}/{} vs {}/{}），重新开始",
+                    task.id,
+                    p.total,
+                    p.chunk,
+                    total,
+                    chunk
+                );
+                PartsState {
+                    total,
+                    chunk,
+                    done: vec![],
+                    partial: vec![],
+                }
+            }
+            None => PartsState {
                 total,
                 chunk,
                 done: vec![],
                 partial: vec![],
-            });
+            },
+        };
         parts.done.sort_by_key(|r| r.0);
         parts.partial.retain(|(s, o)| *o > *s && *o <= total);
         // 重跑（自动重试 / 重启恢复）时进度必须以 parts 为准，
@@ -766,11 +856,16 @@ impl Engine {
             // 不预分配：文件长度随实际写入增长，用户能直接从大小看出进度，
             // 中断残留也不会出现「看着完整其实没下完」的假象。
             // 分片用 write_at 定位写入，稀疏文件的空洞在最后一片写完时自然填满。
+            // 有续传进度时必须确认临时文件仍在且长度足够；不能 create 重建后误判完成。
+            let has_progress = !parts.done.is_empty() || !parts.partial.is_empty();
+            if has_progress {
+                check_resume_temp(&task.temp_path, &parts)?;
+            }
             let f = OpenOptions::new()
-                .create(true)
+                .create(!has_progress)
                 .read(true)
                 .write(true)
-                .truncate(false)
+                .truncate(!has_progress)
                 .open(&task.temp_path)?;
             Some(Arc::new(f))
         };
@@ -927,6 +1022,8 @@ impl Engine {
             f.sync_all()?;
         }
         drop(file);
+        // 收尾前核对实际落盘长度：宁可明确失败，也不能把被截断/丢失的文件改成完成
+        verify_final_len(&task.temp_path, total)?;
         if !link.md5.is_empty() || !link.sha1.is_empty() {
             let path = task.temp_path.clone();
             let md5 = link.md5.clone();
@@ -1394,7 +1491,15 @@ fn parts_path_for(dest: &Path) -> PathBuf {
 
 /// 这些错误重试也没用（等再久也不会自己变好）
 fn is_fatal_error(msg: &str) -> bool {
-    ["磁盘", "空间不足", "不存在", "没有可用的下载地址"]
+    [
+        "磁盘",
+        "空间不足",
+        "不存在",
+        "没有可用的下载地址",
+        "长度不一致",
+        "长度不足",
+        "续传状态文件损坏",
+    ]
         .iter()
         .any(|k| msg.contains(k))
 }
@@ -1676,9 +1781,68 @@ mod parts_tests {
         ctx.checkpoint(50, 80);
         ctx.complete(50, 100);
 
-        let st = load_parts(&path).expect("parts 应可读回");
+        let st = load_parts_checked(&path)
+            .expect("parts 应可读回")
+            .expect("parts 文件应存在");
         assert_eq!(st.total, 100);
         assert_eq!(st.done, vec![(50, 100)]);
         assert_eq!(st.partial, vec![(0, 20)]);
+    }
+
+    #[test]
+    fn missing_parts_is_none_but_corrupt_parts_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // 文件不存在：全新任务，返回 None
+        assert!(load_parts_checked(&dir.path().join("missing.parts"))
+            .unwrap()
+            .is_none());
+        // 文件存在但内容损坏：必须报错，不能当成全新任务整份重下
+        let corrupt = dir.path().join("corrupt.parts");
+        std::fs::write(&corrupt, b"{not json").unwrap();
+        let err = load_parts_checked(&corrupt).unwrap_err().to_string();
+        assert!(err.contains("续传状态文件损坏"), "err={err}");
+    }
+
+    #[test]
+    fn resume_temp_missing_or_truncated_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("file.bin.gezi-part");
+        let parts = PartsState {
+            total: 100,
+            chunk: 100,
+            done: vec![],
+            partial: vec![(0, 60)],
+        };
+        // 无进度时不需要临时文件
+        let empty = PartsState {
+            total: 100,
+            chunk: 100,
+            done: vec![],
+            partial: vec![],
+        };
+        assert!(check_resume_temp(&temp, &empty).is_ok());
+        // 文件不存在
+        let err = check_resume_temp(&temp, &parts).unwrap_err().to_string();
+        assert!(err.contains("续传临时文件不存在"), "err={err}");
+        // 文件被截断
+        std::fs::write(&temp, vec![0u8; 20]).unwrap();
+        let err = check_resume_temp(&temp, &parts).unwrap_err().to_string();
+        assert!(err.contains("长度不足"), "err={err}");
+        // 长度足够
+        std::fs::write(&temp, vec![0u8; 60]).unwrap();
+        assert!(check_resume_temp(&temp, &parts).is_ok());
+    }
+
+    #[test]
+    fn final_length_check_accepts_exact_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("final.bin");
+        std::fs::write(&path, vec![1u8; 10]).unwrap();
+        assert!(verify_final_len(&path, 10).is_ok());
+        let err = verify_final_len(&path, 11).unwrap_err().to_string();
+        assert!(err.contains("长度不一致"), "err={err}");
+        let missing = dir.path().join("missing.bin");
+        let err = verify_final_len(&missing, 10).unwrap_err().to_string();
+        assert!(err.contains("不存在"), "err={err}");
     }
 }

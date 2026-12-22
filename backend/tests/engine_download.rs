@@ -901,3 +901,83 @@ async fn finalization_failure_does_not_redownload() {
         "收尾失败后不应重下整份文件：served={total_served}, size={size}"
     );
 }
+
+/// 续传状态显示已完成，但临时文件被外部删除时：
+/// 不能悄悄重建空文件并标记完成，也不能整份重下。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_temp_with_complete_parts_is_not_marked_done() {
+    let size = 2 * 1024 * 1024 + 123;
+    let data = Arc::new(vec![0u8; size as usize]);
+    let url = spawn_mock_server(data.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 32));
+    engine.set_retry_delay(0);
+
+    let dest = tmp.path().join("out");
+    std::fs::create_dir_all(&dest).unwrap();
+    let name = "test.bin";
+    // 伪造续传状态：已全部完成，但对应的 .gezi-part 临时文件不存在
+    let parts_path = dest.join("test.gezi.parts");
+    std::fs::write(
+        &parts_path,
+        format!(r#"{{"total":{size},"chunk":{size},"done":[[0,{size}]],"partial":[]}}"#),
+    )
+    .unwrap();
+
+    let link = DownloadLink {
+        fid: "f1".into(),
+        name: name.into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
+        stored_folder: String::new(),
+    };
+    let entry = FileEntry {
+        fid: "f1".into(),
+        name: name.into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        name.into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "share".into(), String::new()),
+        1,
+        StorageMode::Shared,
+        OnExists::default(),
+    );
+
+    let mut failed = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if *task.status.read() == TaskStatus::Failed {
+            failed = true;
+            break;
+        }
+        if *task.status.read() == TaskStatus::Done {
+            break;
+        }
+    }
+    assert!(
+        failed,
+        "临时文件丢失时不应标记完成, status={:?}, error={:?}",
+        *task.status.read(),
+        task.error.read().clone()
+    );
+    let err = task.error.read().clone();
+    assert!(err.contains("续传临时文件"), "error={err}");
+    assert!(!dest.join(name).exists(), "不应生成目标文件");
+}

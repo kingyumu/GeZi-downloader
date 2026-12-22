@@ -12,4 +12,4 @@ desktop_applaunchname = si.diyu.gezi.main
 micro_app             = true
 ctl_stop              = true
 os_min_version        = 1.2.0401
-changelog             = 2.4.7：下载前检查同名文件（大小一致跳过、不一致另存或覆盖）；取消预分配，文件大小随下载增长
+changelog             = 2.4.7：下载前检查同名文件（大小一致跳过、不一致另存或覆盖）；取消预分配，文件大小随下载增长；收尾核对落盘长度，临时文件丢失或截断时不会误判完成
