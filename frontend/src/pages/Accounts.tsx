@@ -216,7 +216,7 @@ export default function Accounts({ accounts, onChanged }: Props) {
                   rows={4}
                   value={cookie}
                   onChange={(e) => setCookie(e.target.value)}
-                  placeholder="粘贴完整 Cookie，至少包含 __puus=..."
+                  placeholder="粘贴从请求头复制的完整 Cookie（需包含 __puus=...）"
                   spellCheck={false}
                 />
               </div>
@@ -231,8 +231,9 @@ export default function Accounts({ accounts, onChanged }: Props) {
                         <span>
                           1. 浏览器登录 {pan === 'quark' ? 'pan.quark.cn' : 'drive.uc.cn'}（网页版）
                         </span>
-                        <span>2. F12 → Application / 存储 → Cookies → 选中对应域名</span>
-                        <span>3. 复制 __puus 的值，或整行全选复制</span>
+                        <span>2. 按 F12 打开开发者工具，切换到「Network / 网络」面板并刷新页面</span>
+                        <span>3. 任选一条请求，在「请求头 / Request Headers」中复制完整的 Cookie 值</span>
+                        <span>4. 粘贴到上方输入框，点击「校验并保存」</span>
                       </Space>
                     ),
                   },
