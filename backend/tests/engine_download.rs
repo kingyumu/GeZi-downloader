@@ -764,3 +764,140 @@ async fn renames_existing_file_with_different_size() {
     assert_eq!(dest.file_name().unwrap(), "movie (1).bin");
     assert_eq!(std::fs::read(&existing).unwrap().len(), 100, "原文件不应被改动");
 }
+
+/// 收尾阶段失败（哈希校验不过）不应触发整份重新下载：
+/// 进度应保留在 parts 中，重试只重复收尾，不重发文件数据。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalization_failure_does_not_redownload() {
+    use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+
+    let size = 2 * 1024 * 1024 + 777;
+    let data = Arc::new((0..size).map(|i| (i % 199) as u8).collect::<Vec<u8>>());
+    let served = Arc::new(AtomicU64::new(0));
+
+    // 自定义 mock：统计实际发出的字节数
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let data = data.clone();
+        let served = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    continue;
+                };
+                let data = data.clone();
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut range: Option<(u64, u64)> = None;
+                    for line in req.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                            let v = v.trim();
+                            if let Some(spec) = v.strip_prefix("bytes=") {
+                                if let Some((a, b)) = spec.split_once('-') {
+                                    let start: u64 = a.trim().parse().unwrap_or(0);
+                                    let end: u64 = b
+                                        .trim()
+                                        .parse()
+                                        .unwrap_or(data.len() as u64 - 1)
+                                        .min(data.len() as u64 - 1);
+                                    range = Some((start, end));
+                                }
+                            }
+                        }
+                    }
+                    let total = data.len() as u64;
+                    let (start, end) = range.unwrap_or((0, total - 1));
+                    let slice = &data[start as usize..=(end as usize)];
+                    let head = if range.is_some() {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len(), start, end, total
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        )
+                    };
+                    served.fetch_add(slice.len() as u64, AOrd::Relaxed);
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+    }
+    let url = format!("http://{addr}/file.bin");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 32));
+    engine.set_retry_delay(0);
+
+    let link = DownloadLink {
+        fid: "f1".into(),
+        name: "test.bin".into(),
+        size: size as i64,
+        url,
+        headers: vec![],
+        // 故意给错误的 md5，让收尾阶段的哈希校验必然失败
+        md5: "00000000000000000000000000000000".into(),
+        sha1: String::new(),
+        stored_folder: String::new(),
+    };
+    let entry = FileEntry {
+        fid: "f1".into(),
+        name: "test.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let dest = tmp.path().join("out");
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "test.bin".into(),
+        dest.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "share".into(), String::new()),
+        4,
+        StorageMode::Shared,
+        OnExists::default(),
+    );
+
+    let mut failed = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if *task.status.read() == TaskStatus::Failed {
+            failed = true;
+            break;
+        }
+        if *task.status.read() == TaskStatus::Done {
+            break;
+        }
+    }
+    assert!(
+        failed,
+        "哈希校验失败后应最终进入 Failed, status={:?}, error={:?}",
+        *task.status.read(),
+        task.error.read().clone()
+    );
+    let total_served = served.load(AOrd::Relaxed);
+    // 若发生整份重下，会接近 3×size（首次 + 2 次自动重试）；正常应只有 1×size + 探测请求
+    assert!(
+        total_served < size * 3 / 2,
+        "收尾失败后不应重下整份文件：served={total_served}, size={size}"
+    );
+}
