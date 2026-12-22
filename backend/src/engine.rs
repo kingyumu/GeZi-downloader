@@ -51,6 +51,37 @@ impl TaskStatus {
     }
 }
 
+/// 目标文件已存在时的处理策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnExists {
+    /// 大小一致则跳过，否则另存为 (1)（默认，最安全）
+    Auto,
+    /// 一律跳过已存在文件
+    Skip,
+    /// 覆盖已存在文件
+    Overwrite,
+    /// 一律另存为 (n)
+    Rename,
+}
+
+impl Default for OnExists {
+    fn default() -> Self {
+        OnExists::Auto
+    }
+}
+
+/// 已存在文件的信息（供前端提示用户选择）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExistingFile {
+    pub name: String,
+    pub local_size: u64,
+    pub remote_size: u64,
+    /// 本地大小与远端大小是否一致
+    pub same_size: bool,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StorageMode {
@@ -78,6 +109,8 @@ pub struct TaskView {
     pub chunks_total: u32,
     pub chunks_done: u32,
     pub can_play: bool,
+    /// 因目标文件已存在而跳过（未实际下载）
+    pub skipped: bool,
 }
 
 pub struct TaskHandle {
@@ -116,6 +149,8 @@ pub struct TaskHandle {
     pub moov_ready: AtomicBool,
     /// 阿里转存临时目录（结束后清理）
     pub cleanup_folders: RwLock<Vec<String>>,
+    /// 因目标文件已存在而跳过（未实际下载）
+    pub skipped: AtomicBool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -160,6 +195,7 @@ impl TaskHandle {
             chunks_total: self.chunks_total.load(Ordering::Relaxed),
             chunks_done: self.chunks_done.load(Ordering::Relaxed),
             can_play: self.can_play(),
+            skipped: self.skipped.load(Ordering::Relaxed),
         }
     }
 
@@ -332,16 +368,18 @@ impl Engine {
         share: crate::pan::ShareRef,
         conns: usize,
         storage: StorageMode,
+        on_exists: OnExists,
     ) -> Arc<TaskHandle> {
         let id = uuid::Uuid::new_v4().to_string();
         let safe_name = sanitize_filename(&name);
-        let dest_path = unique_path(&dest_dir, &safe_name);
         let total: u64 = links
             .iter()
             .map(|l| l.size.max(0) as u64)
             .max()
             .unwrap_or(0)
             .max(entries.iter().map(|e| e.size.max(0) as u64).max().unwrap_or(0));
+        // 先检查目标文件是否已存在，按用户策略决定跳过/覆盖/另存
+        let (dest_path, skipped) = resolve_dest_path(&dest_dir, &safe_name, total, on_exists);
         let conns = conns.clamp(1, 128);
 
         let cleanup_folders: Vec<String> = links
@@ -395,9 +433,31 @@ impl Engine {
             etag: RwLock::new(None),
             moov_ready: AtomicBool::new(false),
             cleanup_folders: RwLock::new(cleanup_folders),
+            skipped: AtomicBool::new(skipped),
         });
 
         self.tasks.insert(id, handle.clone());
+        if skipped {
+            // 文件已存在且大小一致：标记为已完成，不启动下载线程，不预分配
+            *handle.status.write() = TaskStatus::Done;
+            handle.done.store(total, Ordering::Relaxed);
+            handle.finished_at.store(now(), Ordering::Relaxed);
+            *handle.error.write() = "目标文件已存在且大小一致，已跳过下载".into();
+            let _ = self.db.add_history(
+                handle.uid,
+                &HistoryRow {
+                    id: handle.id.clone(),
+                    pan: handle.pan.as_str().into(),
+                    name: handle.name.clone(),
+                    size: total as i64,
+                    path: handle.dest_path.display().to_string(),
+                    finished_at: now(),
+                },
+            );
+            // 不落库为待恢复任务（它是终态），但仍插入列表供前端展示
+            self.persist(&handle);
+            return handle;
+        }
         self.persist(&handle);
         self.start(handle.clone());
         handle
@@ -581,6 +641,7 @@ impl Engine {
                 etag: RwLock::new(None),
                 moov_ready: AtomicBool::new(false),
                 cleanup_folders: RwLock::new(cleanup_folders),
+                skipped: AtomicBool::new(false),
             });
             self.tasks.insert(row.id, handle);
             count += 1;
@@ -702,13 +763,15 @@ impl Engine {
             let _ = std::fs::File::create(&task.temp_path)?;
             None
         } else {
+            // 不预分配：文件长度随实际写入增长，用户能直接从大小看出进度，
+            // 中断残留也不会出现「看着完整其实没下完」的假象。
+            // 分片用 write_at 定位写入，稀疏文件的空洞在最后一片写完时自然填满。
             let f = OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .truncate(false)
                 .open(&task.temp_path)?;
-            f.set_len(total)?;
             Some(Arc::new(f))
         };
 
@@ -1184,6 +1247,54 @@ pub fn sanitize_filename(name: &str) -> String {
         out = out.chars().take(200).collect();
     }
     out
+}
+
+/// 目标文件是否已存在且大小一致（远端大小未知时视为不一致，不做静默跳过）
+pub fn existing_file(dir: &Path, name: &str, remote_size: u64) -> Option<ExistingFile> {
+    let safe = sanitize_filename(name);
+    let candidate = dir.join(&safe);
+    let meta = std::fs::metadata(&candidate).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let local_size = meta.len();
+    Some(ExistingFile {
+        name: safe,
+        local_size,
+        remote_size,
+        same_size: remote_size > 0 && local_size == remote_size,
+        path: candidate.display().to_string(),
+    })
+}
+
+/// 根据策略决定最终落盘路径。返回 (最终路径, 是否跳过下载)。
+/// - 无同名文件：原路径，下载
+/// - 同名存在：按 on_exists 策略处理
+pub fn resolve_dest_path(
+    dir: &Path,
+    name: &str,
+    remote_size: u64,
+    on_exists: OnExists,
+) -> (PathBuf, bool) {
+    let candidate = dir.join(name);
+    let exists = std::fs::metadata(&candidate)
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !exists {
+        return (candidate, false);
+    }
+    let same_size = remote_size > 0
+        && std::fs::metadata(&candidate)
+            .map(|m| m.len() == remote_size)
+            .unwrap_or(false);
+    match on_exists {
+        // 大小一致说明之前已经下完整了，直接跳过，不重复占空间
+        OnExists::Auto if same_size => (candidate, true),
+        OnExists::Skip => (candidate, true),
+        OnExists::Overwrite => (candidate, false),
+        // 大小不一致（或未知）：另存为 (n)，绝不静默覆盖用户已有文件
+        OnExists::Auto | OnExists::Rename => (unique_path(dir, name), false),
+    }
 }
 
 fn unique_path(dir: &Path, name: &str) -> PathBuf {

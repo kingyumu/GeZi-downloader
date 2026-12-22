@@ -8,7 +8,7 @@
 use gezi_backend::config::Config;
 use gezi_backend::crypto::Cipher;
 use gezi_backend::db::Db;
-use gezi_backend::engine::{Engine, StorageMode, TaskStatus};
+use gezi_backend::engine::{OnExists, Engine, StorageMode, TaskStatus};
 use gezi_backend::pan::{DownloadLink, FileEntry, PanKind, ShareRef};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -140,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         ShareRef::new(PanKind::Quark, "own".into(), String::new()),
         std::env::var("GEZI_CONNS").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
         StorageMode::Shared,
+        OnExists::default(),
     );
 
     let mut last = 0u64;

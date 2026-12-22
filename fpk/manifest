@@ -1,5 +1,5 @@
 appname               = si.diyu.gezi
-version               = 2.4.6
+version               = 2.4.7
 display_name          = 鸽子下载
 desc                  = 三网盘（夸克 / UC / 阿里云盘）分享链接下载工具：免转存直链、多连接分片、断点续传，直接把文件下载到 NAS。<br/>请仅用于下载你有权访问的内容。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = si.diyu.gezi.main
 micro_app             = true
 ctl_stop              = true
 os_min_version        = 1.2.0401
-changelog             = 2.4.6：卸载时仅当用户明确选择「彻底删除」才清理数据，空值或未选择一律保留
+changelog             = 2.4.7：下载前检查同名文件（大小一致跳过、不一致另存或覆盖）；取消预分配，文件大小随下载增长

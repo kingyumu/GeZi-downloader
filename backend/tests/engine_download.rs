@@ -4,7 +4,7 @@
 use gezi_backend::config::Config;
 use gezi_backend::crypto::Cipher;
 use gezi_backend::db::Db;
-use gezi_backend::engine::{Engine, StorageMode, TaskStatus};
+use gezi_backend::engine::{OnExists, Engine, StorageMode, TaskStatus};
 use gezi_backend::pan::{DownloadLink, FileEntry, PanKind, ShareRef};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -128,6 +128,7 @@ async fn downloads_multipart_file_with_correct_bytes() {
         ShareRef::new(PanKind::Quark, "share".into(), String::new()),
         8,
         StorageMode::Shared,
+        OnExists::default(),
     );
 
     let mut ok = false;
@@ -192,6 +193,7 @@ async fn sequential_mode_writes_correct_file() {
         ShareRef::new(PanKind::Uc, "s".into(), String::new()),
         8,
         StorageMode::Sequential,
+        OnExists::default(),
     );
 
     for _ in 0..300 {
@@ -246,6 +248,7 @@ async fn bad_link_fails_gracefully() {
         ShareRef::new(PanKind::Quark, "s".into(), String::new()),
         2,
         StorageMode::Shared,
+        OnExists::default(),
     );
     for _ in 0..600 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -365,6 +368,7 @@ async fn pause_stops_progress_and_resume_finishes() {
         ShareRef::new(PanKind::Quark, "s".into(), String::new()),
         1,
         StorageMode::Shared,
+        OnExists::default(),
     );
 
     // 等它真正开始写入
@@ -481,6 +485,7 @@ async fn falls_back_when_server_ignores_range() {
         ShareRef::new(PanKind::Quark, "s".into(), String::new()),
         16,
         StorageMode::Shared,
+        OnExists::default(),
     );
 
     for _ in 0..300 {
@@ -663,6 +668,7 @@ async fn auto_retries_after_failure() {
         ShareRef::new(PanKind::Quark, "s".into(), String::new()),
         2,
         StorageMode::Shared,
+        OnExists::default(),
     );
     let mut ok = false;
     for _ in 0..600 {
@@ -679,4 +685,82 @@ async fn auto_retries_after_failure() {
     assert!(ok, "自动重试没有生效");
     let written = tokio::fs::read(dest.join("retry.bin")).await.unwrap();
     assert_eq!(written, data.as_ref().to_vec());
+}
+
+/// 目标文件已存在且大小一致时，按 Auto 策略应跳过下载，不产生新文件
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skips_existing_file_with_same_size() {
+    let size = 4096u64;
+    let dir = tempfile::tempdir().unwrap();
+    let dest_dir = dir.path().to_path_buf();
+    // 预先放一个"已下载完整"的文件
+    let existing = dest_dir.join("movie.bin");
+    std::fs::write(&existing, vec![7u8; size as usize]).unwrap();
+
+    let cfg = test_config(dir.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+
+    let link = DownloadLink {
+        fid: "s".into(),
+        name: "movie.bin".into(),
+        size: size as i64,
+        url: "http://127.0.0.1:1/unused".into(), // 不会真的去请求
+        headers: vec![],
+        md5: String::new(),
+        sha1: String::new(),
+        stored_folder: String::new(),
+    };
+    let entry = FileEntry {
+        fid: "s".into(),
+        name: "movie.bin".into(),
+        size: size as i64,
+        is_dir: false,
+        token: String::new(),
+        updated_at: 0,
+    };
+    let task = engine.spawn(
+        0,
+        PanKind::Quark,
+        "movie.bin".into(),
+        dest_dir.clone(),
+        vec![entry],
+        vec![link],
+        "acc".into(),
+        ShareRef::new(PanKind::Quark, "s".into(), String::new()),
+        4,
+        StorageMode::Shared,
+        OnExists::Auto,
+    );
+
+    // 应立即为 Done，且 skipped=true
+    assert_eq!(*task.status.read(), TaskStatus::Done);
+    assert!(task.view().skipped, "应标记为跳过");
+    assert_eq!(task.view().done, size);
+    // 不该出现 (1) 副本
+    assert!(!dest_dir.join("movie (1).bin").exists(), "不应生成副本");
+    // 原文件内容未被改动
+    let content = std::fs::read(&existing).unwrap();
+    assert_eq!(content, vec![7u8; size as usize]);
+}
+
+/// 同名但大小不一致时，另存为 (1)，不覆盖原文件
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renames_existing_file_with_different_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest_dir = dir.path().to_path_buf();
+    let existing = dest_dir.join("movie.bin");
+    std::fs::write(&existing, vec![1u8; 100]).unwrap(); // 本地 100 字节，远端 4096
+
+    let cfg = test_config(dir.path());
+    let db = Arc::new(Db::open(&cfg.etc_dir.join("gezi.db")).unwrap());
+    let cipher = Arc::new(Cipher::new(&cfg.etc_dir).unwrap());
+    let engine = Arc::new(Engine::new(cfg, db, reqwest::Client::new(), cipher, 8));
+
+    // 只验证路径解析，不起下载
+    let (dest, skipped) = gezi_backend::engine::resolve_dest_path(&dest_dir, "movie.bin", 4096, OnExists::Auto);
+    assert!(!skipped, "大小不一致不应跳过");
+    assert_eq!(dest.file_name().unwrap(), "movie (1).bin");
+    assert_eq!(std::fs::read(&existing).unwrap().len(), 100, "原文件不应被改动");
 }

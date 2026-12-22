@@ -34,7 +34,18 @@ export interface TaskView {
   chunks_total: number
   chunks_done: number
   can_play: boolean
+  skipped: boolean
 }
+
+export interface ExistingFile {
+  name: string
+  local_size: number
+  remote_size: number
+  same_size: boolean
+  path: string
+}
+
+export type OnExists = 'auto' | 'skip' | 'overwrite' | 'rename'
 
 export interface HistoryRow {
   id: string

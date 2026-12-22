@@ -230,12 +230,8 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
     [selectedRows],
   )
 
-  const startDownload = async (force = false) => {
+  const doCreate = async (onExists: import('../types').OnExists, force = false) => {
     if (!result) return
-    if (!selectedRows.length) {
-      message.warning('请先选择要下载的文件')
-      return
-    }
     setCreating(true)
     try {
       const r = await api.createTasks({
@@ -243,8 +239,14 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
         files: selectedRows,
         dest_dir: destDir,
         force,
+        on_exists: onExists,
       })
-      message.success(`已创建 ${r.tasks.length} 个任务`)
+      const skipped = r.tasks.filter((t) => t.skipped).length
+      if (skipped > 0) {
+        message.success(`已创建 ${r.tasks.length - skipped} 个任务，${skipped} 个已存在被跳过`)
+      } else {
+        message.success(`已创建 ${r.tasks.length} 个任务`)
+      }
       onTasksCreated()
       goTasks()
     } catch (e) {
@@ -256,13 +258,85 @@ export default function Home({ accounts, settings, onTasksCreated, goAccounts, g
           okText: '仍然下载',
           cancelText: '取消',
           okButtonProps: { danger: true },
-          onOk: () => startDownload(true),
+          onOk: () => doCreate(onExists, true),
         })
       } else {
         message.error(msg)
       }
     } finally {
       setCreating(false)
+    }
+  }
+
+  const startDownload = async () => {
+    if (!result) return
+    if (!selectedRows.length) {
+      message.warning('请先选择要下载的文件')
+      return
+    }
+    setCreating(true)
+    try {
+      // 先探测目标目录里有没有同名文件，按大小是否一致给出处理选项
+      const check = await api.checkExisting({ files: selectedRows, dest_dir: destDir })
+      const same = check.existing.filter((e) => e.same_size)
+      const diff = check.existing.filter((e) => !e.same_size)
+      if (check.existing.length === 0) {
+        setCreating(false)
+        await doCreate('auto')
+        return
+      }
+      setCreating(false)
+      let dialog: ReturnType<typeof modal.confirm> | null = null
+      const close = () => dialog?.destroy()
+      const choose = (strategy: import('../types').OnExists) => {
+        close()
+        void doCreate(strategy)
+      }
+      dialog = modal.confirm({
+        title: '目标目录已有同名文件',
+        width: 560,
+        content: (
+          <div style={{ fontSize: 13 }}>
+            <Typography.Paragraph style={{ marginBottom: 8 }}>
+              检测到 {same.length} 个文件大小一致（已下载完整），{diff.length} 个大小不一致。
+            </Typography.Paragraph>
+            {same.slice(0, 3).map((e) => (
+              <div key={e.path} className="row-sub" style={{ whiteSpace: 'normal' }}>
+                ✓ {e.name}（{fmtBytes(e.local_size)}，将跳过）
+              </div>
+            ))}
+            {diff.slice(0, 3).map((e) => (
+              <div key={e.path} className="row-sub" style={{ whiteSpace: 'normal' }}>
+                ! {e.name}（本地 {fmtBytes(e.local_size)} / 远端 {fmtBytes(e.remote_size)}）
+              </div>
+            ))}
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 10, marginBottom: 0 }}>
+              选择「跳过并另存」：大小一致的跳过，大小不一致的另存为 (1)，不覆盖任何现有文件。
+            </Typography.Paragraph>
+          </div>
+        ),
+        onOk: () => choose('auto'),
+        onCancel: () => close(),
+        footer: () => (
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+            <button className="btn-quiet" onClick={close}>
+              取消
+            </button>
+            <button className="btn-quiet" onClick={() => choose('overwrite')}>
+              全部覆盖
+            </button>
+            <button className="btn-quiet" onClick={() => choose('rename')}>
+              全部另存
+            </button>
+            <button className="btn-primary" onClick={() => choose('auto')}>
+              跳过并另存
+            </button>
+          </div>
+        ),
+      })
+    } catch (e) {
+      setCreating(false)
+      message.error((e as Error).message)
     }
   }
 

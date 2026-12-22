@@ -14,6 +14,7 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -33,6 +34,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/shares/{key}/entries", get(list_entries))
         // 任务
         .route("/tasks", get(list_tasks).post(create_tasks))
+        .route("/tasks/check-existing", post(check_existing))
         .route("/tasks/{id}", delete(remove_task))
         .route("/tasks/{id}/pause", post(pause_task))
         .route("/tasks/{id}/resume", post(resume_task))
@@ -539,11 +541,77 @@ struct CreateTaskBody {
     /// 磁盘空间不足时，用户确认后强制开始
     #[serde(default)]
     force: bool,
+    /// 目标文件已存在时的处理策略
+    #[serde(default)]
+    on_exists: crate::engine::OnExists,
+}
+
+#[derive(Deserialize)]
+struct CheckExistingBody {
+    files: Vec<FileEntry>,
+    #[serde(default)]
+    dest_dir: String,
+}
+
+#[derive(Serialize)]
+struct CheckExistingResult {
+    existing: Vec<crate::engine::ExistingFile>,
+    /// 额外需要的磁盘空间（跳过已存在且大小一致的文件后）
+    need_bytes: u64,
 }
 
 #[derive(Serialize)]
 struct CreateTaskResult {
     tasks: Vec<crate::engine::TaskView>,
+}
+
+/// 解析目标目录：空则用设置里的默认目录（再空则用应用数据目录）
+fn resolve_dest_dir(st: &AppState, settings: &Settings, dest_raw: &str) -> AppResult<PathBuf> {
+    let dest_raw = if dest_raw.trim().is_empty() {
+        settings.default_dir.clone()
+    } else {
+        dest_raw.trim().to_string()
+    };
+    let dir = if dest_raw.is_empty() {
+        st.cfg.user_downloads(0) // 调用方会用真实 uid 覆盖
+    } else {
+        if !dest_raw.starts_with('/') {
+            return Err(AppError::bad("下载目录必须是绝对路径"));
+        }
+        PathBuf::from(dest_raw)
+    };
+    Ok(dir)
+}
+
+/// 检查这些文件在目标目录是否已存在，供前端提示用户选择策略
+async fn check_existing(
+    State(st): State<Arc<AppState>>,
+    user: User,
+    Json(body): Json<CheckExistingBody>,
+) -> AppResult<Json<CheckExistingResult>> {
+    let settings = load_settings(&st, user.uid)?;
+    let mut dir = resolve_dest_dir(&st, &settings, &body.dest_dir)?;
+    if settings.default_dir.is_empty() && body.dest_dir.trim().is_empty() {
+        dir = st.cfg.user_downloads(user.uid);
+    }
+    let mut existing = Vec::new();
+    let mut need_bytes = 0u64;
+    for f in body.files.iter().filter(|f| !f.is_dir) {
+        let remote = f.size.max(0) as u64;
+        if let Some(e) = crate::engine::existing_file(&dir, &f.name, remote) {
+            existing.push(e);
+            if !existing.last().unwrap().same_size {
+                // 大小不一致：另存一份需要额外空间
+                need_bytes += remote;
+            }
+        } else {
+            need_bytes += remote;
+        }
+    }
+    Ok(Json(CheckExistingResult {
+        existing,
+        need_bytes,
+    }))
 }
 
 async fn create_tasks(
@@ -565,19 +633,10 @@ async fn create_tasks(
     drop(cached);
 
     let settings = load_settings(&st, user.uid)?;
-    let dest_raw = if body.dest_dir.trim().is_empty() {
-        settings.default_dir.clone()
-    } else {
-        body.dest_dir.trim().to_string()
-    };
-    let dest_dir = if dest_raw.is_empty() {
-        st.cfg.user_downloads(user.uid)
-    } else {
-        if !dest_raw.starts_with('/') {
-            return Err(AppError::bad("下载目录必须是绝对路径"));
-        }
-        std::path::PathBuf::from(dest_raw)
-    };
+    let mut dest_dir = resolve_dest_dir(&st, &settings, &body.dest_dir)?;
+    if settings.default_dir.is_empty() && body.dest_dir.trim().is_empty() {
+        dest_dir = st.cfg.user_downloads(user.uid);
+    }
     std::fs::create_dir_all(&dest_dir)?;
     if !is_writable(&dest_dir) {
         return Err(AppError::bad(format!(
@@ -593,12 +652,23 @@ async fn create_tasks(
         "auto" => crate::engine::detect_storage_mode(&dest_dir),
         _ => crate::engine::StorageMode::Shared,
     };
-    // 下载前空间检查（原桌面版同款）：算不出来/查不到一律放行，宁可漏拦不可误挡
+    // 下载前空间检查：只算真正需要新写入的字节。
+    // 已存在且大小一致的文件会被跳过，不重复占用空间。
     let need: u64 = body
         .files
         .iter()
         .filter(|f| !f.is_dir)
-        .map(|f| f.size.max(0) as u64)
+        .map(|f| {
+            let remote = f.size.max(0) as u64;
+            let skipped = crate::engine::existing_file(&dest_dir, &f.name, remote)
+                .map(|e| e.same_size)
+                .unwrap_or(false);
+            if skipped {
+                0
+            } else {
+                remote
+            }
+        })
         .sum();
     if !body.force && need > 0 {
         if let Ok(free) = fs2::available_space(&dest_dir) {
@@ -655,6 +725,7 @@ async fn create_tasks(
             share.clone(),
             conns,
             storage,
+            body.on_exists,
         );
         views.push(task.view());
     }

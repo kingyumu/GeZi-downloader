@@ -74,6 +74,11 @@ export const api = {
     ),
 
   tasks: () => request<TaskView[]>('/api/tasks'),
+  checkExisting: (body: { files: FileEntry[]; dest_dir?: string }) =>
+    request<{ existing: import('./types').ExistingFile[]; need_bytes: number }>(
+      '/api/tasks/check-existing',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   createTasks: (body: {
     share_key: string
     files: FileEntry[]
@@ -81,6 +86,7 @@ export const api = {
     conns?: number
     storage?: string
     force?: boolean
+    on_exists?: import('./types').OnExists
   }) => request<{ tasks: TaskView[] }>('/api/tasks', { method: 'POST', body: JSON.stringify(body) }),
   pause: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/pause`, { method: 'POST' }),
   resume: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/resume`, { method: 'POST' }),

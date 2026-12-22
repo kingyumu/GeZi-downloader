@@ -208,7 +208,16 @@ export default function Tasks({ tasks, onChanged, goAccounts, goHome }: Props) {
                     </div>
 
                     {t.error && (
-                      <div style={{ color: 'var(--red)', fontSize: 12, marginTop: 4 }}>{t.error}</div>
+                      <div
+                        style={{
+                          color: t.skipped ? 'var(--label-2)' : 'var(--red)',
+                          fontSize: 12,
+                          marginTop: 4,
+                        }}
+                      >
+                        {t.skipped ? '⏭ ' : ''}
+                        {t.error}
+                      </div>
                     )}
 
                     <div style={{ display: 'flex', gap: 2, flexWrap: 'wrap', marginTop: 4 }}>
